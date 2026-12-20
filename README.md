@@ -8,12 +8,32 @@ or persists anything.
 ## Install
 
 ```sh
-# npm (downloads a prebuilt binary for your platform)
+# npm (downloads a prebuilt binary, then scans this device and writes a config)
 npm install -g llmtop
 
-# or build from source (Rust 1.88+)
+# or build from source (Rust 1.88+), then:
 cargo build --release --locked
+llmtop scan --write   # one-time device scan; writes the default config
 ```
+
+## Auto-discovery
+
+`llmtop scan` probes this device (loopback by default) for Ollama, vLLM and
+SGLang on the common ports 11434, 8000, 8001, 8080 and 30000. Engine identity
+comes from the metrics themselves (`/metrics` prefixes), never from a guess.
+
+```sh
+llmtop scan                 # list what is running
+llmtop scan --json          # machine-readable
+llmtop scan --host 10.0.0.5 # probe another trusted host
+llmtop scan --write         # save to $XDG_CONFIG_HOME/llmtop/config.toml
+```
+
+The npm installer runs `llmtop scan --write` automatically after installing
+(best-effort; it never fails the install). At runtime, if no `--config` or
+`--endpoint` is given and no saved config exists, llmtop scans the device and
+uses whatever it finds. An existing config is never overwritten without
+`--force`.
 
 ## Use
 

@@ -1,6 +1,7 @@
 mod engine;
 mod gateway;
 mod requests;
+mod scan;
 mod sources;
 mod ui;
 
@@ -22,6 +23,8 @@ const EXAMPLE_CONFIG: &str = include_str!("../example.toml");
 #[derive(Parser)]
 #[command(version, about = "Live terminal dashboard for Ollama, vLLM and SGLang")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Repeat: NAME=ENGINE:http://HOST:PORT (ollama, sglang, vllm).
     #[arg(long = "endpoint", value_name = "NAME=ENGINE:URL")]
     endpoints: Vec<Endpoint>,
@@ -37,6 +40,25 @@ struct Args {
     /// Print a two-sample snapshot instead of opening the terminal UI.
     #[arg(long)]
     once: bool,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Probe this device for Ollama/vLLM/SGLang and print or write a config.
+    Scan {
+        /// Write detected endpoints to the default config file.
+        #[arg(long)]
+        write: bool,
+        /// Overwrite an existing config file.
+        #[arg(long)]
+        force: bool,
+        /// Print JSON instead of a human-readable list.
+        #[arg(long)]
+        json: bool,
+        /// Probe this host instead of 127.0.0.1.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
 }
 type Data<T> = Result<T, String>;
 enum Update {
@@ -120,13 +142,23 @@ fn worker(
 }
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Scan {
+        write,
+        force,
+        json,
+        host,
+    }) = args.command
+    {
+        return scan::run(&host, write, force, json);
+    }
     if args.init {
         println!("{EXAMPLE_CONFIG}");
         return Ok(());
     }
-    let config = match args.config {
-        Some(path) => sources::read_config(&path)?,
-        None => sources::Config {
+    let config = if let Some(path) = args.config {
+        sources::read_config(&path)?
+    } else if !args.endpoints.is_empty() {
+        sources::Config {
             endpoints: args
                 .endpoints
                 .iter()
@@ -137,7 +169,35 @@ fn main() -> Result<()> {
                 })
                 .collect(),
             gateways: Vec::new(),
-        },
+        }
+    } else {
+        // No explicit configuration: use the saved config if one exists,
+        // otherwise discover engines on this device automatically.
+        match scan::config_path().filter(|p| p.exists()) {
+            Some(path) => sources::read_config(&path)?,
+            None => {
+                let found = scan::scan("127.0.0.1", Duration::from_millis(700));
+                anyhow::ensure!(
+                    !found.is_empty(),
+                    "no Ollama/vLLM/SGLang engines detected on this device; \nuse --endpoint, --config, or `llmtop scan --write`"
+                );
+                eprintln!(
+                    "Auto-detected {} engine(s) on this device; run `llmtop scan --write` to save a config.",
+                    found.len()
+                );
+                sources::Config {
+                    endpoints: found
+                        .iter()
+                        .map(|f| sources::Endpoint {
+                            name: f.name.clone(),
+                            engine: f.engine.slug().to_owned(),
+                            url: f.url.clone(),
+                        })
+                        .collect(),
+                    gateways: Vec::new(),
+                }
+            }
+        }
     };
     let api_key = args
         .api_key_file

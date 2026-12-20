@@ -1,6 +1,6 @@
 {
   "name": "llmtop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "btop-style terminal dashboard for local Ollama, vLLM and SGLang inference",
   "license": "MIT",
   "repository": {

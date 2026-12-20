@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 "use strict";
-// Downloads the prebuilt llmtop binary for this platform from GitHub Releases.
-const { execFileSync } = require("node:child_process");
+// Downloads the prebuilt llmtop binary for this platform from GitHub Releases,
+// then best-effort scans the device and writes an initial config.
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -61,10 +62,24 @@ function main() {
       fs.unlinkSync(tmp);
       clearInterval(wait);
       console.log(`llmtop: installed ${exe}`);
+      autoConfigure(exe);
     } catch (err) {
       // File may still be downloading; retry on next tick.
     }
   }, 200);
+}
+
+// Scan this device for Ollama/vLLM/SGLang and write an initial config.
+// Best-effort: never fails the installation.
+function autoConfigure(exe) {
+  try {
+    const result = spawnSync(exe, ["scan", "--write"], { stdio: "ignore", timeout: 20000 });
+    if (result.status === 0) {
+      console.log("llmtop: scanned this device for local inference engines");
+    }
+  } catch (err) {
+    // Ignored on purpose; `llmtop scan --write` can be run later.
+  }
 }
 
 try {
