@@ -1,0 +1,15 @@
+# Trimmed public capture used for vLLM parsing and counter-rate tests.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="local-model"} 0.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="local-model"} 0.0
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="local-model"} 0.0
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0",model_name="local-model"} 250322.0
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="local-model"} 122.0
+vllm:request_generation_tokens_count{engine="0",model_name="local-model"} 11.0
+vllm:request_generation_tokens_sum{engine="0",model_name="local-model"} 122.0
+vllm:e2e_request_latency_seconds_count{engine="0",model_name="local-model"} 11.0
+vllm:e2e_request_latency_seconds_sum{engine="0",model_name="local-model"} 106.46493124961853

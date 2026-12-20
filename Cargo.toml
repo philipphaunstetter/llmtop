@@ -1,0 +1,22 @@
+[package]
+name = "llmtop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Live terminal dashboard for local Ollama, vLLM and SGLang inference"
+license = "MIT"
+repository = "https://github.com/philipphaunstetter/llmtop"
+readme = "README.md"
+keywords = ["tui", "llm", "monitoring", "vllm", "ollama"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+prometheus-parse = "0.3"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"

@@ -1,0 +1,31 @@
+# Every item is explicit; no default endpoints or account-specific settings.
+# Run: llmtop --config your-config.toml
+# All collector commands must be supplied by the user and are trusted executables.
+[[endpoints]]
+name = "local-ollama"
+engine = "ollama"
+url = "http://127.0.0.1:11434"
+
+[[endpoints]]
+name = "local-vllm"
+engine = "vllm"
+url = "http://127.0.0.1:8000/v1"
+
+[[endpoints]]
+name = "local-sglang"
+engine = "sglang"
+url = "http://127.0.0.1:8000"
+
+# Optional: a request-history collector for an ALREADY RUNNING gateway.
+# It must emit NDJSON records: {"time":"2026-01-01T00:00:00Z", "model":"...",
+# "input":100, "output":20, "app":"desktop", "caller":"127.0.0.1"}.
+# The app label is explicit; a generic library/User-Agent is not an app identity.
+# A shared key alias does not imply a shared or distinct application.
+# Keep API keys out of this file and command-line arguments. For a private
+# local collector, read its key from a secret manager or local secret file.
+# [[gateways]]
+# name = "local-gateway"
+# engine = "other"
+# command = "node /path/to/your-read-only-request-collector"
+# poll_interval_secs = 5
+# max_rows = 100
