@@ -1,3 +1,5 @@
 /target/
+/dist/
 npm/node_modules/
 npm/bin/llmtop
+npm/*.tgz
