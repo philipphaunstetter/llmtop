@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const https = require("node:https");
 
-const version = require("../package.json").version;
+const version = require("./package.json").version;
 const repo = "philipphaunstetter/llmtop";
 
 function target() {
