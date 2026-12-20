@@ -5,6 +5,18 @@ SGLang**, with or without a gateway. Rust, Ratatui and Crossterm. It reads only
 metrics and optional request metadata; it never sends prompts, restarts services,
 or persists anything.
 
+## Install
+
+```sh
+# npm (downloads a prebuilt binary for your platform)
+npm install -g llmtop
+
+# or build from source (Rust 1.88+)
+cargo build --release --locked
+```
+
+## Use
+
 ```sh
 cargo build --release --locked
 

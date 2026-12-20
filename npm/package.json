@@ -1,0 +1,22 @@
+{
+  "name": "llmtop",
+  "version": "0.1.0",
+  "description": "btop-style terminal dashboard for local Ollama, vLLM and SGLang inference",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/philipphaunstetter/llmtop.git"
+  },
+  "os": ["linux", "darwin"],
+  "cpu": ["x64", "arm64"],
+  "bin": {
+    "llmtop": "bin/llmtop.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": ["bin", "install.js"],
+  "engines": {
+    "node": ">=16"
+  }
+}
