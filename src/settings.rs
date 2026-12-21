@@ -43,17 +43,15 @@ impl std::fmt::Display for Theme {
 #[serde(rename_all = "lowercase")]
 pub enum GraphSymbol {
     #[default]
-    Braille,
     Bar,
-    Block,
+    Line,
     Dot,
 }
 impl std::fmt::Display for GraphSymbol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            GraphSymbol::Braille => "braille",
             GraphSymbol::Bar => "bar",
-            GraphSymbol::Block => "block",
+            GraphSymbol::Line => "line",
             GraphSymbol::Dot => "dot",
         })
     }
@@ -72,7 +70,7 @@ impl Default for Settings {
         Self {
             theme: Theme::Classic,
             update_ms: 500,
-            graph_symbol: GraphSymbol::Braille,
+            graph_symbol: GraphSymbol::Bar,
             rounded: true,
         }
     }
@@ -80,12 +78,7 @@ impl Default for Settings {
 
 impl Settings {
     pub const THEMES: [Theme; 3] = [Theme::Classic, Theme::Nord, Theme::Amber];
-    pub const SYMBOLS: [GraphSymbol; 4] = [
-        GraphSymbol::Braille,
-        GraphSymbol::Bar,
-        GraphSymbol::Block,
-        GraphSymbol::Dot,
-    ];
+    pub const SYMBOLS: [GraphSymbol; 3] = [GraphSymbol::Bar, GraphSymbol::Line, GraphSymbol::Dot];
     pub const UPDATES: [u64; 4] = [250, 500, 1000, 2000];
 
     /// (label, value, help) rows shown in the options menu.
@@ -104,7 +97,7 @@ impl Settings {
             (
                 "Graph symbol",
                 format!("{}", self.graph_symbol),
-                "Marker used to draw the charts.",
+                "Filled bars, dots, or a dotted line.",
             ),
             (
                 "Rounded corners",
@@ -126,7 +119,7 @@ impl Settings {
             .iter()
             .position(|t| *t == self.graph_symbol)
             .unwrap_or(0);
-        self.graph_symbol = Self::SYMBOLS[(i as i64 + dir as i64).rem_euclid(4) as usize];
+        self.graph_symbol = Self::SYMBOLS[(i as i64 + dir as i64).rem_euclid(3) as usize];
     }
     pub fn cycle_update(&mut self, dir: i32) {
         let i = Self::UPDATES
@@ -187,7 +180,7 @@ mod tests {
         s.cycle_update(-1);
         assert_eq!(s.update_ms, 250);
         s.cycle_symbol(1);
-        assert_eq!(s.graph_symbol, GraphSymbol::Bar);
+        assert_eq!(s.graph_symbol, GraphSymbol::Line);
     }
 
     #[test]

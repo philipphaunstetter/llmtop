@@ -49,6 +49,15 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Keep polling configured request collectors into the local store.
+    Collect {
+        /// TOML config with [[gateways]] sections.
+        #[arg(short, long)]
+        config: Option<std::path::PathBuf>,
+        /// Read a collector API key from this file, not command-line arguments.
+        #[arg(long, name = "api-key-file")]
+        api_key_file: Option<std::path::PathBuf>,
+    },
     /// Probe this device for Ollama/vLLM/SGLang and print or write a config.
     Scan {
         /// Write detected endpoints to the default config file.
@@ -73,18 +82,16 @@ enum Update {
 struct Backend {
     name: String,
     engine: gateway::Engine,
-    requests: Option<usize>,
     status: Option<Data<engine::Sample>>,
     last_update: Option<Instant>,
     samples: usize,
     history: VecDeque<Option<engine::Sample>>,
 }
 impl Backend {
-    fn new(name: String, engine: gateway::Engine, requests: Option<usize>) -> Self {
+    fn new(name: String, engine: gateway::Engine) -> Self {
         Self {
             name,
             engine,
-            requests,
             status: None,
             last_update: None,
             samples: 0,
@@ -172,6 +179,13 @@ fn main() -> Result<()> {
     {
         return scan::run(&host, write, force, json);
     }
+    if let Some(Command::Collect {
+        config,
+        api_key_file,
+    }) = args.command
+    {
+        return run_collect(config, api_key_file);
+    }
     if args.init {
         println!("{EXAMPLE_CONFIG}");
         return Ok(());
@@ -238,14 +252,23 @@ fn main() -> Result<()> {
             let name = source.name().to_owned();
             let engine = source.engine();
             source.worker(&tx, &update_ms);
-            Ok(Backend::new(name, engine, None))
+            Ok(Backend::new(name, engine))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Request history: the on-disk store recorded by `llmtop collect` first,
+    // then any live collectors configured in the config file.
     let mut requests = Vec::new();
-    for (i, source) in config.gateways.iter().enumerate() {
+    if let Some(path) = requests::store_path() {
+        let stored = requests::read_store(&path);
+        if !stored.is_empty() {
+            requests.push(Some(Ok(stored)));
+        }
+    }
+    for source in &config.gateways {
+        let index = requests.len();
         requests::worker(
             &tx,
-            i,
+            index,
             &requests::Config {
                 command: source.command.clone(),
                 poll_interval_secs: source.poll_interval_secs,
@@ -254,13 +277,14 @@ fn main() -> Result<()> {
             api_key.as_deref(),
         );
         requests.push(None);
-        if backends.is_empty() {
-            backends.push(Backend::new(
-                format!("{} ({})", source.name, source.engine),
-                source.engine,
-                Some(i),
-            ));
-        }
+    }
+    if backends.is_empty()
+        && let Some(source) = config.gateways.first()
+    {
+        backends.push(Backend::new(
+            format!("{} ({})", source.name, source.engine),
+            source.engine,
+        ));
     }
     anyhow::ensure!(
         !backends.is_empty(),
@@ -330,6 +354,71 @@ fn main() -> Result<()> {
     ratatui::try_restore()?;
     Ok(result?)
 }
+fn run_collect(
+    config_path: Option<std::path::PathBuf>,
+    api_key_file: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let config = if let Some(path) = config_path {
+        sources::read_config(&path)?
+    } else {
+        let path = scan::config_path().filter(|p| p.exists()).context(
+            "no saved config; pass --config with [[gateways]] sections or run `llmtop scan --write` first",
+        )?;
+        sources::read_config(&path)?
+    };
+    anyhow::ensure!(
+        !config.gateways.is_empty(),
+        "the config has no [[gateways]] section; a collector command is required to record request history"
+    );
+    let api_key = api_key_file
+        .map(std::fs::read_to_string)
+        .transpose()?
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty());
+    let store_path = requests::store_path()
+        .context("cannot determine a state directory for the request store")?;
+    let mut merged = requests::read_store(&store_path);
+    let mut seen: std::collections::HashSet<String> =
+        merged.iter().map(requests::fingerprint).collect();
+    let (tx, rx) = mpsc::channel();
+    for source in &config.gateways {
+        requests::worker(
+            &tx,
+            0,
+            &requests::Config {
+                command: source.command.clone(),
+                poll_interval_secs: source.poll_interval_secs,
+                max_rows: source.max_rows,
+            },
+            api_key.as_deref(),
+        );
+    }
+    eprintln!("recording requests into {}", store_path.display());
+    let mut last_write = Instant::now() - Duration::from_secs(2);
+    for update in rx.iter() {
+        let mut changed = false;
+        if let Update::Gateway(_, rows) = update
+            && let Ok(list) = *rows
+        {
+            for request in list {
+                if seen.insert(requests::fingerprint(&request)) {
+                    merged.push(request);
+                    changed = true;
+                }
+            }
+        }
+        if changed && last_write.elapsed() >= Duration::from_secs(1) {
+            if merged.len() > requests::STORE_MAX {
+                merged.drain(..merged.len() - requests::STORE_MAX);
+            }
+            requests::write_store(&store_path, &merged)
+                .context("cannot write the request store")?;
+            last_write = Instant::now();
+            eprintln!("request store: {} record(s)", merged.len());
+        }
+    }
+    Ok(())
+}
 fn snapshot(app: &mut App, rx: Receiver<Update>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(9);
     while app.backends.iter().any(|b| b.samples < 2) || app.requests.iter().any(|g| g.is_none()) {
@@ -359,25 +448,19 @@ fn snapshot(app: &mut App, rx: Receiver<Update>) -> Result<()> {
                 ui::num(s.mean_e2e),
                 ui::rounded(s.completions)
             );
-            let source = backend.requests.and_then(|i| app.requests.get(i));
-            if let Some(Some(Ok(rows))) = source {
-                for request in rows
-                    .iter()
-                    .filter(|r| crate::requests::served_model(r, &s.models).is_some())
-                    .take(5)
-                {
-                    println!(
-                        "  {} | app: {} | {} in / {} out | route: {} | {} | {} | caller: {}",
-                        ui::safe(&request.time),
-                        ui::safe(request.app().unwrap_or("—")),
-                        ui::count(request.input),
-                        ui::count(request.output),
-                        ui::safe(request.route.as_deref().unwrap_or(request.model.as_str())),
-                        ui::duration(request.duration_ms),
-                        ui::safe(request.status.as_deref().unwrap_or("—")),
-                        ui::caller(request)
-                    );
-                }
+            let rows = crate::requests::merged_rows(&app.requests, &s.models);
+            for request in rows.into_iter().take(5) {
+                println!(
+                    "  {} | app: {} | {} in / {} out | route: {} | {} | {} | caller: {}",
+                    ui::safe(&request.time),
+                    ui::safe(request.app().unwrap_or("—")),
+                    ui::count(request.input),
+                    ui::count(request.output),
+                    ui::safe(request.route.as_deref().unwrap_or(request.model.as_str())),
+                    ui::duration(request.duration_ms),
+                    ui::safe(request.status.as_deref().unwrap_or("—")),
+                    ui::caller(request)
+                );
             }
         } else {
             let error = backend

@@ -3,10 +3,93 @@ pub use crate::gateway::Request;
 use crate::{engine::LoadedModel, worker as spawn_worker};
 use serde::Deserialize;
 use std::{
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, atomic::AtomicU64, mpsc::Sender},
     time::Duration,
 };
+
+/// Upper bound on records kept in the on-disk request store.
+pub const STORE_MAX: usize = 5000;
+
+/// Where `llmtop collect` stores recorded requests and the CLI reads them back.
+pub fn store_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
+        })?;
+    Some(base.join("llmtop").join("requests.ndjson"))
+}
+
+/// Stable identity of a request record, used to deduplicate collector output.
+pub fn fingerprint(r: &Request) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        r.time,
+        r.app.as_deref().unwrap_or(""),
+        r.key_alias.as_deref().unwrap_or(""),
+        r.model,
+        r.route.as_deref().unwrap_or(""),
+        r.input.unwrap_or(u64::MAX),
+        r.output.unwrap_or(u64::MAX),
+        r.duration_ms.unwrap_or(u64::MAX),
+    )
+}
+
+pub fn read_store(path: &Path) -> Vec<Request> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<Request> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(request) = serde_json::from_str::<Request>(line) {
+            rows.push(request);
+        }
+    }
+    if rows.len() > STORE_MAX {
+        rows = rows.split_off(rows.len() - STORE_MAX);
+    }
+    rows
+}
+
+pub fn write_store(path: &Path, records: &[Request]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = String::new();
+    for request in records {
+        let line = serde_json::to_string(request)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let tmp = path.with_extension("ndjson.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Merge every request source (store file plus live collectors), deduplicated
+/// and newest-first, filtered to models served by the selected backend.
+pub fn merged_rows<'a>(
+    sources: &'a [Option<Result<Vec<Request>, String>>],
+    models: &'a [LoadedModel],
+) -> Vec<&'a Request> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<&Request> = Vec::new();
+    for list in sources.iter().flatten().filter_map(|r| r.as_ref().ok()) {
+        for request in list.iter() {
+            if served_model(request, models).is_some() && seen.insert(fingerprint(request)) {
+                rows.push(request);
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.time.cmp(&a.time));
+    rows
+}
 
 #[derive(Deserialize)]
 pub struct Config {

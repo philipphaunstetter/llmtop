@@ -72,7 +72,7 @@ changes, `r` toggles rounded corners, `m`/`q`/`Esc` closes.
 | --- | --- | --- |
 | Color theme | classic, nord, amber | Borders, charts and highlights |
 | Update ms | 250, 500, 1000, 2000 | Engine metrics poll interval |
-| Graph symbol | braille, bar, block, dot | Chart marker |
+| Graph symbol | bar, line, dot | Filled bars, dots or a dotted line |
 | Rounded corners | true/false | Border style |
 
 Changes apply immediately and are saved to
@@ -98,10 +98,22 @@ cosmetic preferences are stored — never endpoints, keys or request data.
   request's context. `/v1/models` (or Ollama `/api/ps`) supplies the configured
   window when available.
 
-## Optional request history (gateway sidecar)
+## Optional request history
 
-Request history is optional and comes from an explicitly configured collector
-command, not from a hard-coded database or container. In your config:
+Engines expose aggregate counters, not per-request streams, so request history
+comes from an explicitly configured collector command. A small background
+daemon keeps it live, btop-style:
+
+```sh
+llmtop collect
+```
+
+The daemon polls every configured collector, deduplicates records and stores
+them in `$XDG_STATE_HOME/llmtop/requests.ndjson` (fallback
+`~/.local/state/llmtop/`, capped at 5000 records). `llmtop` loads that store
+when it starts, so history is available even while the daemon is not running.
+
+In your config:
 
 ```toml
 [[gateways]]
@@ -111,6 +123,12 @@ command = "node /path/to/your-read-only-request-collector"
 poll_interval_secs = 5
 max_rows = 100
 ```
+
+An example read-only collector for LiteLLM spend logs stored in Postgres ships
+in `examples/collectors/litellm-spend-logs.sh`; it needs the container name
+through the environment, e.g.
+`LITELLM_DB_CONTAINER=my-postgres examples/collectors/litellm-spend-logs.sh`.
+It reads metadata only and never selects API keys, prompts or responses.
 
 The collector must emit NDJSON records on stdout, one per completed request:
 

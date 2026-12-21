@@ -1,19 +1,15 @@
 use crate::{
-    App, Backend, HISTORY,
+    App, Backend,
     engine::Sample,
     gateway::Request,
     settings::{GraphSymbol, Theme},
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
-    symbols::Marker,
     text::{Line, Span},
-    widgets::{
-        Axis, Block, BorderType, Borders, Chart, Clear, Dataset, Gauge, GraphType, Paragraph, Row,
-        Table,
-    },
+    widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Row, Table},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,14 +119,6 @@ impl Theme {
                     .add_modifier(Modifier::BOLD),
             },
         }
-    }
-}
-fn marker(symbol: GraphSymbol) -> Marker {
-    match symbol {
-        GraphSymbol::Braille => Marker::Braille,
-        GraphSymbol::Bar => Marker::Bar,
-        GraphSymbol::Block => Marker::Block,
-        GraphSymbol::Dot => Marker::Dot,
     }
 }
 fn gauge_color(p: &Palette, ratio: Option<f64>) -> Color {
@@ -430,48 +418,98 @@ fn graph(
     app: &App,
     metric: impl Fn(&Sample) -> Option<f64>,
 ) {
-    let mut segments = vec![vec![]];
-    let start = HISTORY.saturating_sub(backend.history.len());
-    let mut max = 1.0_f64;
-    for (i, sample) in backend.history.iter().enumerate() {
-        if let Some(value) = sample.as_ref().and_then(&metric) {
-            max = max.max(value);
-            segments
-                .last_mut()
-                .unwrap()
-                .push(((start + i) as f64, value));
-        } else if !segments.last().unwrap().is_empty() {
-            segments.push(vec![]);
-        }
-    }
-    let border = block(title, &app.settings.theme.palette(), app.settings.rounded);
-    if segments.iter().all(Vec::is_empty) {
-        frame.render_widget(
-            Paragraph::new(" —").style(Style::new().fg(app.settings.theme.palette().dim)),
-            border.inner(area),
-        );
-        frame.render_widget(border, area);
+    let p = app.settings.theme.palette();
+    let border = block(title, &p, app.settings.rounded);
+    let inner = border.inner(area);
+    let values: Vec<Option<f64>> = backend
+        .history
+        .iter()
+        .map(|s| s.as_ref().and_then(&metric))
+        .collect();
+    frame.render_widget(border, area);
+    if values.iter().all(Option::is_none) {
+        frame.render_widget(Paragraph::new(" —").style(Style::new().fg(p.dim)), inner);
         return;
     }
-    let datasets: Vec<_> = segments
-        .iter()
-        .filter(|points| !points.is_empty())
-        .map(|points| {
-            Dataset::default()
-                .marker(marker(app.settings.graph_symbol))
-                .graph_type(GraphType::Bar)
-                .style(Style::new().fg(color))
-                .data(points)
-        })
-        .collect();
+    let max = values.iter().flatten().copied().fold(1.0_f64, f64::max);
+    let label_w = 4.min(inner.width.saturating_sub(8));
+    let plot_w = inner.width.saturating_sub(label_w);
+    if plot_w < 2 || inner.height < 3 {
+        return;
+    }
+    // Y-axis labels in the left gutter.
     frame.render_widget(
-        Chart::new(datasets).block(border).y_axis(
-            Axis::default()
-                .bounds([0.0, max])
-                .labels([Span::raw("0"), Span::raw(format!("{max:.0}"))]),
-        ),
-        area,
+        Paragraph::new(Span::raw(format!("{max:.0}")))
+            .style(Style::new().fg(p.dim))
+            .alignment(Alignment::Right),
+        Rect::new(inner.x, inner.y, label_w, 1),
     );
+    frame.render_widget(
+        Paragraph::new(Span::raw("0"))
+            .style(Style::new().fg(p.dim))
+            .alignment(Alignment::Right),
+        Rect::new(inner.x, inner.bottom(), label_w, 1),
+    );
+    let buf = frame.buffer_mut();
+    let mut put = |x: u16, y: u16, symbol: &str, fg: Color| {
+        if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+            cell.set_symbol(symbol);
+            cell.set_fg(fg);
+        }
+    };
+    // Baseline.
+    let base_y = inner.bottom() - 1;
+    for x in inner.x + label_w..inner.x + label_w + plot_w {
+        put(x, base_y, "─", p.dim);
+    }
+    // Newest samples, right-aligned, one column each.
+    let n = values.len().min(plot_w as usize);
+    let start_i = values.len() - n;
+    let rows = inner.height - 1;
+    let x0 = inner.x + label_w + (plot_w - n as u16);
+    let row_of = |v: f64| -> u16 {
+        base_y - 1 - ((v / max).clamp(0.0, 1.0) * (rows - 1) as f64).round() as u16
+    };
+    let ramp = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    for i in 0..n {
+        let Some(v) = values[start_i + i] else {
+            continue;
+        };
+        let x = (x0 + i as u16).min(inner.right() - 1);
+        match app.settings.graph_symbol {
+            GraphSymbol::Bar => {
+                let fh = (v / max).clamp(0.0, 1.0) * rows as f64;
+                let solid = fh.floor() as u16;
+                let rem = fh - fh.floor();
+                for r in 0..solid.min(rows) {
+                    let y = base_y - 1 - r;
+                    if y >= inner.y {
+                        put(x, y, "█", color);
+                    }
+                }
+                if rem > 0.08 {
+                    let y = base_y - 1 - solid;
+                    if y >= inner.y {
+                        let idx = ((rem * 8.0).ceil() as usize).clamp(1, 8);
+                        put(x, y, ramp[idx - 1], color);
+                    }
+                }
+            }
+            GraphSymbol::Line | GraphSymbol::Dot => {
+                let y = row_of(v).max(inner.y);
+                let dot = matches!(app.settings.graph_symbol, GraphSymbol::Dot);
+                put(x, y, if dot { "·" } else { "•" }, color);
+                if !dot
+                    && i > 0
+                    && x > x0
+                    && let Some(prev) = values[start_i + i - 1]
+                {
+                    let my = (row_of(prev).max(inner.y) + y) / 2;
+                    put(x - 1, my, "·", p.dim);
+                }
+            }
+        }
+    }
 }
 
 fn request_table(frame: &mut Frame, area: Rect, app: &App, sample: Option<&Sample>, p: &Palette) {
@@ -482,32 +520,29 @@ fn request_table(frame: &mut Frame, area: Rect, app: &App, sample: Option<&Sampl
             app.settings.rounded,
         ))
     };
-    let source = app.backends[app.selected]
+    if app.requests.is_empty() {
+        return frame.render_widget(
+            message(
+                " No request history configured: run `llmtop collect` or add [[gateways]].".into(),
+            ),
+            area,
+        );
+    }
+    if let Some(e) = app
         .requests
-        .and_then(|i| app.requests.get(i));
-    let records = match source {
-        None => {
-            return frame.render_widget(
-                message(" No request history configured for this endpoint.".into()),
-                area,
-            );
-        }
-        Some(None) => {
-            return frame
-                .render_widget(message(" Reading configured request source…".into()), area);
-        }
-        Some(Some(Err(e))) => {
-            return frame.render_widget(message(format!(" {}", safe(e))), area);
-        }
-        Some(Some(Ok(records))) => records,
-    };
-    let rows: Vec<_> = records
         .iter()
-        .filter(|r| crate::requests::served_model(r, sample.map_or(&[], |s| &s.models)).is_some())
-        .collect();
+        .filter_map(|s| s.as_ref())
+        .find_map(|r| r.as_ref().err())
+    {
+        return frame.render_widget(message(format!(" {}", safe(e))), area);
+    }
+    if app.requests.iter().all(|s| s.is_none()) {
+        return frame.render_widget(message(" Reading configured request source…".into()), area);
+    }
+    let rows = crate::requests::merged_rows(&app.requests, sample.map_or(&[], |s| &s.models));
     if rows.is_empty() {
         return frame.render_widget(
-            message(" No matching completed requests in the recent sample.".into()),
+            message(" No matching completed requests recorded yet.".into()),
             area,
         );
     }
@@ -648,4 +683,68 @@ fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             ),
         help,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn app_with_history() -> App {
+        let mut backend = Backend::new("t".into(), crate::gateway::Engine::Sglang);
+        for i in 0..30 {
+            backend.history.push_back(Some(Sample {
+                models: vec![],
+                running: Some(1.0),
+                queued: Some(0.0),
+                kv_fraction: Some(0.1),
+                used_tokens: Some(100),
+                pool_tokens: Some(1000),
+                input_tps: Some(10.0 + i as f64),
+                output_tps: Some(5.0 + i as f64),
+                mean_input: None,
+                mean_output: None,
+                mean_ttft: None,
+                mean_e2e: None,
+                completions: None,
+                token_source: "test",
+            }));
+        }
+        App {
+            backends: vec![backend],
+            selected: 0,
+            requests: vec![],
+            settings: crate::settings::Settings::default(),
+            menu: None,
+        }
+    }
+
+    #[test]
+    fn graph_renders_pixels() {
+        let app = app_with_history();
+        let mut term = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let area = Rect::new(0, 0, 80, 8);
+        term.draw(|frame| {
+            graph(
+                frame,
+                area,
+                &app.backends[0],
+                "input tok/s",
+                Color::Cyan,
+                &app,
+                |s| s.input_tps,
+            )
+        })
+        .unwrap();
+        let glyphs: Vec<&str> = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| c.symbol() != " " && c.symbol() != " ")
+            .map(|c| c.symbol())
+            .collect();
+        let bars = glyphs.iter().filter(|g| **g == "█").count();
+        assert!(bars > 5, "chart drew too few bar cells (got {bars})");
+    }
 }
