@@ -2,6 +2,7 @@ mod engine;
 mod gateway;
 mod requests;
 mod scan;
+mod settings;
 mod sources;
 mod ui;
 
@@ -12,7 +13,11 @@ use engine::Endpoint;
 use sources::Source;
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -96,6 +101,8 @@ struct App {
     backends: Vec<Backend>,
     selected: usize,
     requests: Vec<Option<Data<Vec<requests::Request>>>>,
+    settings: settings::Settings,
+    menu: Option<usize>,
 }
 impl App {
     fn apply(&mut self, update: Update) {
@@ -127,7 +134,7 @@ impl App {
 }
 fn worker(
     tx: Sender<Update>,
-    interval: Duration,
+    update: Arc<AtomicU64>,
     mut poll: impl FnMut() -> Update + Send + 'static,
 ) {
     thread::spawn(move || {
@@ -136,9 +143,23 @@ fn worker(
             if tx.send(poll()).is_err() {
                 break;
             }
+            let interval = Duration::from_millis(update.load(Ordering::Relaxed).clamp(50, 60_000));
             thread::sleep(interval.saturating_sub(started.elapsed()));
         }
     });
+}
+
+fn change_setting(app: &mut App, update: &Arc<AtomicU64>, dir: i32) {
+    match app.menu.unwrap_or(0) {
+        0 => app.settings.cycle_theme(dir),
+        1 => app.settings.cycle_update(dir),
+        2 => app.settings.cycle_symbol(dir),
+        _ => {}
+    }
+    update.store(app.settings.update_ms, Ordering::Relaxed);
+    if let Err(e) = app.settings.save() {
+        eprintln!("cannot save settings: {e:#}");
+    }
 }
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -206,6 +227,8 @@ fn main() -> Result<()> {
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty());
     let (tx, rx) = mpsc::channel();
+    let app_settings = settings::Settings::load();
+    let update_ms = Arc::new(AtomicU64::new(app_settings.update_ms));
     let mut backends = config
         .endpoints
         .iter()
@@ -214,7 +237,7 @@ fn main() -> Result<()> {
             let source = Source::from_endpoint(endpoint, i)?;
             let name = source.name().to_owned();
             let engine = source.engine();
-            source.worker(&tx);
+            source.worker(&tx, &update_ms);
             Ok(Backend::new(name, engine, None))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -247,6 +270,8 @@ fn main() -> Result<()> {
         backends,
         selected: 0,
         requests,
+        settings: app_settings,
+        menu: None,
     };
     if args.once {
         return snapshot(&mut app, rx);
@@ -264,8 +289,34 @@ fn main() -> Result<()> {
             .and_then(|ready| ready.then(event::read).transpose())
         {
             Ok(Some(Event::Key(key))) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+                KeyCode::Char('q') | KeyCode::Esc if app.menu.is_none() => break Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
+                _ if app.menu.is_some() => {
+                    let count = app.settings.items().len();
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('m') => app.menu = None,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.menu = Some(app.menu.unwrap_or(0).saturating_sub(1))
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.menu = Some((app.menu.unwrap_or(0) + 1).min(count - 1))
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') => {
+                            change_setting(&mut app, &update_ms, 1)
+                        }
+                        KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
+                            change_setting(&mut app, &update_ms, -1)
+                        }
+                        KeyCode::Char('r') | KeyCode::Char(' ') => {
+                            app.settings.toggle_rounded();
+                            if let Err(e) = app.settings.save() {
+                                eprintln!("cannot save settings: {e:#}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                KeyCode::Char('m') => app.menu = Some(0),
                 KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
                     app.selected = (app.selected + 1).min(app.backends.len() - 1)

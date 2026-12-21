@@ -1,6 +1,7 @@
 //! Device discovery: probe loopback for known inference engines and produce a
 //! portable config. Nothing here is host-specific; candidates are generic.
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -12,8 +13,47 @@ use serde::Deserialize;
 
 use crate::engine::Engine;
 
-/// Generic candidate ports for common local inference stacks.
+/// Generic candidate ports for common local inference stacks. Always probed
+/// in addition to whatever the device is actually listening on.
 pub const PORTS: &[u16] = &[11434, 8000, 8001, 8080, 30000];
+
+/// Ports of sockets in LISTEN state on this device.
+/// Linux reads /proc/net/tcp{,6}; other platforms fall back to nothing and
+/// the static candidate list is used.
+pub fn listen_ports() -> Vec<u16> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ports = BTreeSet::new();
+        for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(content) = std::fs::read_to_string(file) {
+                ports.extend(parse_proc_net_tcp(&content));
+            }
+        }
+        ports.into_iter().collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Pure parser for /proc/net/tcp lines; `st` 0A is LISTEN, local_address is
+/// HEX_IP:HEX_PORT.
+pub fn parse_proc_net_tcp(content: &str) -> Vec<u16> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (local, state) = (fields.get(1)?, fields.get(3)?);
+            if *state != "0A" {
+                return None;
+            }
+            let port = local.split_once(':')?.1;
+            u16::from_str_radix(port, 16).ok()
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -35,24 +75,27 @@ impl Engine {
 }
 
 /// Pure detection: engine identity comes from metric name prefixes only.
+/// Repeated lines of the same engine are normal; two *different* engines in
+/// one response means the endpoint is ambiguous and gets no identity.
 pub fn detect_engine(body: &str) -> Option<Engine> {
-    let mut engines = Vec::new();
+    let mut found: Option<Engine> = None;
     for line in body.lines() {
-        if line.starts_with("vllm:") {
-            engines.push(Engine::Vllm);
+        let prefix = if line.starts_with("vllm:") {
+            Engine::Vllm
         } else if line.starts_with("sglang:") {
-            engines.push(Engine::Sglang);
+            Engine::Sglang
         } else if line.starts_with("ollama_") {
-            engines.push(Engine::Ollama);
-        }
-        if engines.len() > 1 {
-            break;
+            Engine::Ollama
+        } else {
+            continue;
+        };
+        match found {
+            None => found = Some(prefix),
+            Some(other) if other != prefix => return None,
+            _ => {}
         }
     }
-    match engines.len() {
-        1 => Some(engines[0]),
-        _ => None,
-    }
+    found
 }
 
 #[derive(Deserialize)]
@@ -117,15 +160,18 @@ fn probe(client: &Client, host: &str, port: u16, timeout: Duration) -> Option<Fo
     })
 }
 
-/// Scan candidate ports in parallel. Returns results sorted by port.
+/// Scan listening ports (plus the static candidates) in parallel.
+/// Returns results sorted by port.
 pub fn scan(host: &str, timeout: Duration) -> Vec<Found> {
+    let mut ports: BTreeSet<u16> = PORTS.iter().copied().collect();
+    ports.extend(listen_ports());
     let client = Client::builder()
         .user_agent(concat!("llmtop/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("client");
     let mut handles = Vec::new();
-    for &port in PORTS {
+    for &port in ports.iter().take(64) {
         let client = client.clone();
         let host = host.to_owned();
         handles.push(thread::spawn(move || probe(&client, &host, port, timeout)));
@@ -140,20 +186,7 @@ pub fn scan(host: &str, timeout: Duration) -> Vec<Found> {
 
 /// Default config location: $XDG_CONFIG_HOME/llmtop/config.toml or ~/.config/...
 pub fn config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("llmtop").join("config.toml"));
-    }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("llmtop")
-            .join("config.toml"),
-    )
+    crate::settings::xdg_path("config.toml")
 }
 
 pub fn render_config(found: &[Found]) -> String {
@@ -256,6 +289,23 @@ mod tests {
     }
 
     #[test]
+    fn repeated_lines_of_one_engine_are_not_ambiguous() {
+        // Real metric bodies contain hundreds of lines of the same engine.
+        let body = "sglang:num_running_reqs 0\nsglang:num_queue_reqs 0\nsglang:token_usage 0.1\n";
+        assert_eq!(detect_engine(body), Some(Engine::Sglang));
+    }
+
+    #[test]
+    fn parses_listening_ports_from_proc_net() {
+        let content = "  sl  local_address rem_address   st tx_queue rx_queue\n\
+            0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 (sk_inode)\n\
+            1: 0100007F:0BB8 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 999 1 (sk_inode)\n\
+            2: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 (sk_inode)\n";
+        // 0x1F40 = 8000, 0x0BB8 = 3000 (ESTABLISHED, skipped), 0x1F90 = 8080.
+        assert_eq!(parse_proc_net_tcp(content), vec![8000, 8080]);
+    }
+
+    #[test]
     fn rendered_config_round_trips() {
         let found = vec![Found {
             name: "ollama-11434".into(),
@@ -292,5 +342,16 @@ mod tests {
             std::env::temp_dir().join(format!("llmtop-scan-empty-{}", std::process::id()));
         assert!(write_config(&[], &empty_dir.join("config.toml"), false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_scan_finds_local_engines() {
+        let found = scan("127.0.0.1", Duration::from_millis(1500));
+        assert!(!found.is_empty(), "live scan found nothing");
     }
 }

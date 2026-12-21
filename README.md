@@ -2,8 +2,9 @@
 
 A btop-style terminal dashboard for local inference engines: **Ollama, vLLM and
 SGLang**, with or without a gateway. Rust, Ratatui and Crossterm. It reads only
-metrics and optional request metadata; it never sends prompts, restarts services,
-or persists anything.
+metrics and optional request metadata; it never sends prompts or restarts
+services. Request data is never persisted; only cosmetic UI settings are saved
+(see Options).
 
 ## Install
 
@@ -19,8 +20,11 @@ llmtop scan --write   # one-time device scan; writes the default config
 ## Auto-discovery
 
 `llmtop scan` probes this device (loopback by default) for Ollama, vLLM and
-SGLang on the common ports 11434, 8000, 8001, 8080 and 30000. Engine identity
-comes from the metrics themselves (`/metrics` prefixes), never from a guess.
+SGLang. On Linux it reads the kernel's listening-socket table
+(`/proc/net/tcp{,6}`) and probes every port the device actually listens on,
+plus the common defaults 11434, 8000, 8001, 8080 and 30000. Engine identity comes from the metrics
+themselves (`/metrics` prefixes), never from a guess — engines on custom ports
+are found too.
 
 ```sh
 llmtop scan                 # list what is running
@@ -53,14 +57,32 @@ cargo build --release --locked
 ./target/release/llmtop --config your-config.toml --once
 ```
 
-Use ↑/↓ (or k/j) to select an endpoint and `q` to quit. Each URL should point to
+Use ↑/↓ (or k/j) to select an endpoint and `q` to quit. Press `m` for the
+options menu. Each URL should point to
 one engine, not a load-balanced gateway. Use host-local or trusted-network HTTP
 endpoints; the tool does not expose a listener. Do not publish `/metrics` to the
 Internet.
 
+## Options menu
+
+`m` opens the options menu (like btop's settings); ↑/↓ selects, ←/→ or +/-
+changes, `r` toggles rounded corners, `m`/`q`/`Esc` closes.
+
+| Setting | Values | Effect |
+| --- | --- | --- |
+| Color theme | classic, nord, amber | Borders, charts and highlights |
+| Update ms | 250, 500, 1000, 2000 | Engine metrics poll interval |
+| Graph symbol | braille, bar, block, dot | Chart marker |
+| Rounded corners | true/false | Border style |
+
+Changes apply immediately and are saved to
+`$XDG_CONFIG_HOME/llmtop/settings.toml` (fallback `~/.config/llmtop/`). Only
+cosmetic preferences are stored — never endpoints, keys or request data.
+
 ## What the numbers mean
 
-- **Live engine metrics**: `/metrics` sampled about every two seconds; 60 samples
+- **Live engine metrics**: `/metrics` sampled at the configured interval
+  (default 500 ms, adjustable in Options); 60 samples
   per graph. Running and queued requests are scheduler gauges. Rates are counter
   differences over measured time; first samples, missing series and observed
   counter resets show as `—`, not as zero. The top line sums fresh, available

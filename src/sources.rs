@@ -3,11 +3,15 @@
 use crate::{
     engine::{Collector, Endpoint as EngineEndpoint},
     gateway::Engine as GatewayEngine,
-    worker,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::{fs, path::Path, str::FromStr, sync::mpsc::Sender, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    str::FromStr,
+    sync::{Arc, atomic::AtomicU64, mpsc::Sender},
+};
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -76,11 +80,11 @@ impl Source {
             crate::engine::Engine::Ollama => GatewayEngine::Ollama,
         }
     }
-    pub fn worker(&self, tx: &Sender<crate::Update>) {
+    pub fn worker(&self, tx: &Sender<crate::Update>, update: &Arc<AtomicU64>) {
         let mut collector = Collector::new(self.collector.endpoint().clone())
             .expect("endpoint validated at construction");
         let id = self.id;
-        worker(tx.clone(), Duration::from_secs(2), move || {
+        crate::worker(tx.clone(), update.clone(), move || {
             crate::Update::Engine(id, Box::new(collector.poll().map_err(|e| format!("{e:#}"))))
         });
     }

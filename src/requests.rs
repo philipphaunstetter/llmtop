@@ -4,7 +4,7 @@ use crate::{engine::LoadedModel, worker as spawn_worker};
 use serde::Deserialize;
 use std::{
     process::{Command, Stdio},
-    sync::mpsc::Sender,
+    sync::{Arc, atomic::AtomicU64, mpsc::Sender},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ fn default_limit() -> u64 {
 
 pub fn worker(tx: &Sender<crate::Update>, index: usize, config: &Config, api_key: Option<&str>) {
     let interval = Duration::from_secs(config.poll_interval_secs.max(1));
+    let interval = Arc::new(AtomicU64::new(interval.as_millis() as u64));
     let command = config.command.clone();
     let api_key = api_key.map(str::to_owned);
     let max_rows = config.max_rows.min(1000) as usize;
