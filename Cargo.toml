@@ -1,6 +1,6 @@
 [package]
 name = "llmtop"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Live terminal dashboard for local Ollama, vLLM and SGLang inference"
