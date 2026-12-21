@@ -1,37 +1,33 @@
-# Every item is explicit; no default endpoints or account-specific settings.
-# Run: llmtop --config your-config.toml
-# All collector commands must be supplied by the user and are trusted executables.
-[[endpoints]]
-name = "local-ollama"
-engine = "ollama"
-url = "http://127.0.0.1:11434"
+# Copy this file, remove examples you don't need, then run:
+#   llmtop --config ./llmtop.toml --once
+# Point each URL at the engine/server base, not at /metrics or /v1.
 
 [[endpoints]]
 name = "local-vllm"
 engine = "vllm"
-url = "http://127.0.0.1:8000/v1"
-
-[[endpoints]]
-name = "local-sglang"
-engine = "sglang"
 url = "http://127.0.0.1:8000"
 
-# oMLX has no /metrics; llmtop polls its admin API instead.
 # [[endpoints]]
-# name = "local-omlx"
+# name = "local-sglang"
+# engine = "sglang"
+# url = "http://127.0.0.1:30000"
+
+# [[endpoints]]
+# name = "local-ollama"
+# engine = "ollama"
+# url = "http://127.0.0.1:11434"
+
+# [[endpoints]]
+# name = "mac"
 # engine = "omlx"
 # url = "http://127.0.0.1:8000"
+# api_key_file = "./omlx.key"  # Optional. File path only, never the key value.
 
-# Optional: a request-history collector for an ALREADY RUNNING gateway.
-# It must emit NDJSON records: {"time":"2026-01-01T00:00:00Z", "model":"...",
-# "input":100, "output":20, "app":"desktop", "caller":"127.0.0.1"}.
-# The app label is explicit; a generic library/User-Agent is not an app identity.
-# A shared key alias does not imply a shared or distinct application.
-# Keep API keys out of this file and command-line arguments. For a private
-# local collector, read its key from a secret manager or local secret file.
+# Optional trusted command producing completed request metadata as NDJSON.
 # [[gateways]]
-# name = "local-gateway"
+# name = "recent-requests"
 # engine = "other"
-# command = "node /path/to/your-read-only-request-collector"
+# endpoint = "local-vllm"  # Optional; bind only if this source belongs to one engine.
+# command = "node /absolute/path/to/your-read-only-collector.mjs"
 # poll_interval_secs = 5
 # max_rows = 100

@@ -1,5 +1,5 @@
 use crate::{
-    App, Backend,
+    App, Backend, GraphPoint,
     engine::Sample,
     gateway::Request,
     settings::{GraphSymbol, Theme},
@@ -39,17 +39,43 @@ pub fn duration(ms: Option<u64>) -> String {
     }
 }
 pub fn models(s: &Sample) -> String {
+    if s.models.is_empty() {
+        return "—".to_owned();
+    }
     let mut names: Vec<_> = s
         .models
         .iter()
-        .map(|m| match (m.max_model_len, s.pool_tokens) {
-            (Some(max), _) if max > 0 => format!("{} (ctx {max})", safe(&m.id)),
-            (_, Some(pool)) if pool > 0 => format!("{} (ctx {pool})", safe(&m.id)),
+        .map(|m| match m.max_model_len {
+            Some(max) if max > 0 => format!("{} (ctx {max})", safe(&m.id)),
             _ => safe(&m.id),
         })
         .collect();
-    names.sort();
+    names.sort_unstable();
     names.join(", ")
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1_u64 << 30) as f64)
+}
+
+pub fn capacity(s: &Sample) -> String {
+    match s.model_memory {
+        Some((used, Some(limit))) => format!("model memory {} / {}", gib(used), gib(limit)),
+        Some((used, None)) => format!("model memory {}", gib(used)),
+        None => match (s.used_tokens, s.pool_tokens) {
+            (Some(used), Some(pool)) if pool > 0 => {
+                format!("KV {} ({used} / {pool} tokens)", percent(s.kv_fraction))
+            }
+            _ => format!("KV {}", percent(s.kv_fraction)),
+        },
+    }
+}
+
+fn capacity_ratio(s: &Sample) -> Option<f64> {
+    if let Some((used, limit)) = s.model_memory {
+        return limit.map(|max| used as f64 / max as f64);
+    }
+    s.kv_fraction
 }
 
 /// btop-like colour scheme; one per theme.
@@ -156,7 +182,7 @@ fn clock() -> String {
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    if frame.area().height < 21 || frame.area().width < 64 {
+    if frame.area().height < 26 || frame.area().width < 64 {
         frame.render_widget(
             Paragraph::new("llmtop • enlarge the terminal (q quits)"),
             frame.area(),
@@ -210,7 +236,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         s.queued
     });
     request_table(frame, history, app, backend.current(), &p);
-    footer_bar(frame, footer, &p);
+    footer_bar(frame, footer, &p, app.settings_error);
     if app.menu.is_some() {
         menu_overlay(frame, area, app, &p);
     }
@@ -281,13 +307,15 @@ fn backend_table(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                     } else {
                         Style::new()
                     }),
-                    Line::from(percent(s.kv_fraction))
-                        .style(Style::new().fg(gauge_color(p, s.kv_fraction))),
+                    Line::from(percent(capacity_ratio(s)))
+                        .style(Style::new().fg(gauge_color(p, capacity_ratio(s)))),
                     Line::from(num(s.input_tps)),
                     Line::from(num(s.output_tps)),
                 ])
             } else {
-                let status = if b.status.is_none() {
+                let status = if b.history_only {
+                    "history"
+                } else if b.status.is_none() {
                     "polling"
                 } else {
                     "unavailable"
@@ -322,7 +350,7 @@ fn backend_table(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                 "engine",
                 "run",
                 "queue",
-                "kv",
+                "%load",
                 "in tok/s",
                 "out tok/s",
             ]
@@ -338,16 +366,19 @@ fn backend_table(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
 fn kv_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let backend = &app.backends[app.selected];
+    let border = block("model / capacity", p, app.settings.rounded);
     let [models_line, gauge_area, stats_line] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .areas(block("kv / model", p, app.settings.rounded).inner(area));
+    .areas(border.inner(area));
+    frame.render_widget(border, area);
     let Some(s) = backend.current() else {
         let status = match &backend.status {
             Some(Err(e)) => safe(e),
             Some(Ok(_)) => "sample is stale".into(),
+            None if backend.history_only => "request history only".into(),
             None => "waiting for first scrape".into(),
         };
         frame.render_widget(
@@ -366,13 +397,10 @@ fn kv_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ])),
         models_line,
     );
-    let capacity = match (s.used_tokens, s.pool_tokens) {
-        (Some(used), Some(pool)) if pool > 0 => format!("{used} / {pool}"),
-        _ => "not exported".into(),
-    };
-    match s.kv_fraction {
+    let capacity = capacity(s);
+    match capacity_ratio(s) {
         Some(ratio) => {
-            let label = format!(" kv {:.0}%  {capacity} ", ratio * 100.0);
+            let label = format!(" {capacity} ");
             frame.render_widget(
                 Gauge::default()
                     .ratio(ratio.clamp(0.0, 1.0))
@@ -384,7 +412,7 @@ fn kv_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         }
         None => frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" kv pool: {capacity}"),
+                format!(" {capacity}"),
                 Style::new().fg(p.dim),
             ))),
             gauge_area,
@@ -403,7 +431,7 @@ fn kv_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled("  E2E ", Style::new().fg(p.dim)),
             Span::raw(format!("{} s", num(s.mean_e2e))),
             Span::styled("  │  ", Style::new().fg(p.dim)),
-            Span::raw(format!("{} completed in sample", rounded(s.completions))),
+            Span::raw(format!("{} reported requests", rounded(s.completions))),
         ])),
         stats_line,
     );
@@ -416,7 +444,7 @@ fn graph(
     title: &'static str,
     color: Color,
     app: &App,
-    metric: impl Fn(&Sample) -> Option<f64>,
+    metric: impl Fn(&GraphPoint) -> Option<f64>,
 ) {
     let p = app.settings.theme.palette();
     let border = block(title, &p, app.settings.rounded);
@@ -432,14 +460,23 @@ fn graph(
         return;
     }
     let max = values.iter().flatten().copied().fold(1.0_f64, f64::max);
-    let label_w = 4.min(inner.width.saturating_sub(8));
+    let label = if max >= 1e9 {
+        format!("{:.1}G", max / 1e9)
+    } else if max >= 1e6 {
+        format!("{:.1}M", max / 1e6)
+    } else if max >= 1e4 {
+        format!("{:.1}k", max / 1e3)
+    } else {
+        format!("{max:.0}")
+    };
+    let label_w = (label.len().max(3) as u16).min(inner.width.saturating_sub(4));
     let plot_w = inner.width.saturating_sub(label_w);
     if plot_w < 2 || inner.height < 3 {
         return;
     }
     // Y-axis labels in the left gutter.
     frame.render_widget(
-        Paragraph::new(Span::raw(format!("{max:.0}")))
+        Paragraph::new(Span::raw(label))
             .style(Style::new().fg(p.dim))
             .alignment(Alignment::Right),
         Rect::new(inner.x, inner.y, label_w, 1),
@@ -448,7 +485,7 @@ fn graph(
         Paragraph::new(Span::raw("0"))
             .style(Style::new().fg(p.dim))
             .alignment(Alignment::Right),
-        Rect::new(inner.x, inner.bottom(), label_w, 1),
+        Rect::new(inner.x, inner.bottom() - 1, label_w, 1),
     );
     let buf = frame.buffer_mut();
     let mut put = |x: u16, y: u16, symbol: &str, fg: Color| {
@@ -520,100 +557,96 @@ fn request_table(frame: &mut Frame, area: Rect, app: &App, sample: Option<&Sampl
             app.settings.rounded,
         ))
     };
-    if app.requests.is_empty() {
-        return frame.render_widget(
-            message(
-                " No request history configured: run `llmtop collect` or add [[gateways]].".into(),
-            ),
-            area,
-        );
+    if !app.requests.is_configured() {
+        return frame.render_widget(message(" Request history off or unavailable.".into()), area);
     }
-    if let Some(e) = app
-        .requests
-        .iter()
-        .filter_map(|s| s.as_ref())
-        .find_map(|r| r.as_ref().err())
-    {
-        return frame.render_widget(message(format!(" {}", safe(e))), area);
-    }
-    if app.requests.iter().all(|s| s.is_none()) {
-        return frame.render_widget(message(" Reading configured request source…".into()), area);
-    }
-    let rows = crate::requests::merged_rows(&app.requests, sample.map_or(&[], |s| &s.models));
-    if rows.is_empty() {
-        return frame.render_widget(
-            message(" No matching completed requests recorded yet.".into()),
-            area,
-        );
-    }
-    let rows = rows.iter().map(|r| {
-        let used = r.input.zip(r.output).and_then(|(i, o)| i.checked_add(o));
-        let ctx = match (
-            used,
-            sample
-                .and_then(|s| crate::requests::served_model(r, &s.models))
-                .and_then(|m| m.max_model_len.or(sample.and_then(|s| s.pool_tokens))),
-        ) {
-            (Some(n), Some(max)) if max > 0 => format!("{:.0}%", n as f64 * 100.0 / max as f64),
-            _ => "—".into(),
-        };
-        let status = r.status.as_deref().unwrap_or("—");
-        let status_style = if status == "success" {
-            Style::new().fg(p.good)
+    let backend = &app.backends[app.selected];
+    let models = sample.map_or(&[][..], |s| s.models.as_slice());
+    let mut rows = app.requests.matching(&backend.name, models).peekable();
+    if rows.peek().is_none() {
+        let text = if let Some((_, e)) = app.requests.messages().next() {
+            if app.requests.pending() && e == "no sample" {
+                " Reading request sources…".into()
+            } else {
+                format!(" {}", safe(e))
+            }
         } else {
-            Style::new().fg(p.bad)
+            " No matching completions. Set up a collector for request history.".into()
         };
-        Row::new([
-            Line::from(safe(&r.time)),
-            Line::from(r.app().map_or_else(|| "—".into(), safe)),
-            Line::from(safe(r.route.as_deref().unwrap_or(r.model.as_str()))),
-            Line::from(count(r.input)),
-            Line::from(count(r.output)),
-            Line::from(ctx),
-            Line::from(duration(r.duration_ms)),
-            Line::from(safe(status)).style(status_style),
-        ])
-    });
+        return frame.render_widget(message(text), area);
+    }
+    let wide = area.width >= 104;
+    let rows = rows
+        .take(usize::from(area.height.saturating_sub(3)))
+        .map(|r| {
+            let used = r.input.zip(r.output).and_then(|(i, o)| i.checked_add(o));
+            let ctx = match (
+                used,
+                crate::requests::served_model(r, models).and_then(|m| m.max_model_len),
+            ) {
+                (Some(n), Some(max)) if max > 0 => format!("{:.0}%", n as f64 * 100.0 / max as f64),
+                _ => "—".into(),
+            };
+            let status = r.status.as_deref().unwrap_or("—");
+            let status_style = if status == "success" {
+                Style::new().fg(p.good)
+            } else {
+                Style::new().fg(p.bad)
+            };
+            let mut cells = vec![
+                Line::from(r.time.get(11..19).unwrap_or("—")),
+                Line::from(r.app().map_or_else(|| "—".into(), safe)),
+                Line::from(safe(r.route.as_deref().unwrap_or(r.model.as_str()))),
+                Line::from(count(r.input)),
+                Line::from(count(r.output)),
+                Line::from(ctx),
+                Line::from(duration(r.duration_ms)),
+                Line::from(safe(status)).style(status_style),
+            ];
+            if wide {
+                cells.push(Line::from(caller(r)));
+            }
+            Row::new(cells)
+        });
+    let mut columns = vec![
+        Constraint::Length(8),
+        Constraint::Fill(1),
+        Constraint::Fill(2),
+        Constraint::Length(7),
+        Constraint::Length(7),
+        Constraint::Length(5),
+        Constraint::Length(8),
+        Constraint::Length(7),
+    ];
+    let mut headers = vec![
+        "UTC",
+        "client app",
+        "route",
+        "input",
+        "output",
+        "ctx",
+        "duration",
+        "status",
+    ];
+    if wide {
+        columns.push(Constraint::Length(19));
+        headers.push("caller IP");
+    }
     frame.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(8),
-                Constraint::Fill(2),
-                Constraint::Fill(1),
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Length(5),
-                Constraint::Length(8),
-                Constraint::Length(7),
-            ],
-        )
-        .header(Row::new(
-            [
-                "utc",
-                "client app",
-                "route",
-                "input",
-                "output",
-                "ctx",
-                "duration",
-                "status",
-            ]
-            .map(|h| {
-                Line::from(h.to_string())
-                    .style(Style::new().fg(p.header).add_modifier(Modifier::BOLD))
-            }),
-        ))
-        .block(block(
-            "request history · recent completions",
-            p,
-            app.settings.rounded,
-        )),
+        Table::new(rows, columns)
+            .header(Row::new(headers.into_iter().map(|h| {
+                Line::from(h).style(Style::new().fg(p.header).add_modifier(Modifier::BOLD))
+            })))
+            .block(block(
+                "request history · recent completions",
+                p,
+                app.settings.rounded,
+            )),
         area,
     );
 }
 
-fn footer_bar(frame: &mut Frame, area: Rect, p: &Palette) {
+fn footer_bar(frame: &mut Frame, area: Rect, p: &Palette, settings_error: bool) {
     let key =
         |s: &'static str| Span::styled(s, Style::new().fg(p.title).add_modifier(Modifier::BOLD));
     let hint = |s: &'static str| Span::styled(s, Style::new().fg(p.dim));
@@ -625,7 +658,11 @@ fn footer_bar(frame: &mut Frame, area: Rect, p: &Palette) {
             hint(" select endpoint   "),
             key("q"),
             hint(" quit   "),
-            hint("— unavailable"),
+            hint(if settings_error {
+                "cannot save settings"
+            } else {
+                "— unavailable"
+            }),
         ])),
         area,
     );
@@ -693,28 +730,19 @@ mod tests {
     fn app_with_history() -> App {
         let mut backend = Backend::new("t".into(), crate::gateway::Engine::Sglang);
         for i in 0..30 {
-            backend.history.push_back(Some(Sample {
-                models: vec![],
+            backend.history.push_back(Some(GraphPoint {
                 running: Some(1.0),
                 queued: Some(0.0),
-                kv_fraction: Some(0.1),
-                used_tokens: Some(100),
-                pool_tokens: Some(1000),
                 input_tps: Some(10.0 + i as f64),
                 output_tps: Some(5.0 + i as f64),
-                mean_input: None,
-                mean_output: None,
-                mean_ttft: None,
-                mean_e2e: None,
-                completions: None,
-                token_source: "test",
             }));
         }
         App {
             backends: vec![backend],
             selected: 0,
-            requests: vec![],
+            requests: crate::requests::History::default(),
             settings: crate::settings::Settings::default(),
+            settings_error: false,
             menu: None,
         }
     }
@@ -736,15 +764,10 @@ mod tests {
             )
         })
         .unwrap();
-        let glyphs: Vec<&str> = term
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .filter(|c| c.symbol() != " " && c.symbol() != " ")
-            .map(|c| c.symbol())
-            .collect();
-        let bars = glyphs.iter().filter(|g| **g == "█").count();
+        let buf = term.backend().buffer();
+        let bars = buf.content().iter().filter(|c| c.symbol() == "█").count();
         assert!(bars > 5, "chart drew too few bar cells (got {bars})");
+        assert_eq!(buf[(3, area.bottom() - 2)].symbol(), "0");
+        assert_eq!(buf[(4, area.bottom() - 1)].symbol(), "─");
     }
 }

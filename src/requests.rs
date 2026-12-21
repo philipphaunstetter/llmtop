@@ -1,169 +1,342 @@
-//! Optional request history from an explicitly configured collector command.
+//! Optional request history from explicitly configured, trusted collector commands.
 pub use crate::gateway::Request;
-use crate::{engine::LoadedModel, worker as spawn_worker};
-use serde::Deserialize;
+use crate::{Data, Update, archive, engine::LoadedModel, sources::Gateway};
+use anyhow::{Context, Result, bail, ensure};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, Signal, kill_process_group},
+};
 use std::{
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, atomic::AtomicU64, mpsc::Sender},
-    time::Duration,
+    collections::BTreeSet,
+    io::Read,
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-/// Upper bound on records kept in the on-disk request store.
-pub const STORE_MAX: usize = 5000;
+const MAX_COLLECTOR_BYTES: usize = 2 * 1024 * 1024;
+const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
 
-/// Where `llmtop collect` stores recorded requests and the CLI reads them back.
-pub fn store_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
-        })?;
-    Some(base.join("llmtop").join("requests.ndjson"))
+#[derive(Default)]
+pub struct History {
+    sources: Vec<Option<Data<Vec<Request>>>>,
+    rows: Vec<Request>,
 }
-
-/// Stable identity of a request record, used to deduplicate collector output.
-pub fn fingerprint(r: &Request) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
-        r.time,
-        r.app.as_deref().unwrap_or(""),
-        r.key_alias.as_deref().unwrap_or(""),
-        r.model,
-        r.route.as_deref().unwrap_or(""),
-        r.input.unwrap_or(u64::MAX),
-        r.output.unwrap_or(u64::MAX),
-        r.duration_ms.unwrap_or(u64::MAX),
-    )
-}
-
-pub fn read_store(path: &Path) -> Vec<Request> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<Request> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(request) = serde_json::from_str::<Request>(line) {
-            rows.push(request);
+impl History {
+    pub fn new(count: usize) -> Self {
+        Self {
+            sources: vec![None; count],
+            rows: Vec::new(),
         }
     }
-    if rows.len() > STORE_MAX {
-        rows = rows.split_off(rows.len() - STORE_MAX);
+    pub fn update(&mut self, index: usize, snapshot: Data<Vec<Request>>) {
+        let source = &mut self.sources[index];
+        if source.as_ref() == Some(&snapshot) {
+            return;
+        }
+        *source = Some(snapshot);
+        self.rows = self
+            .sources
+            .iter()
+            .flatten()
+            .filter_map(|s| s.as_ref().ok())
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .rev()
+            .take(archive::STORE_MAX)
+            .cloned()
+            .collect();
     }
-    rows
+    pub fn pending(&self) -> bool {
+        self.sources.iter().any(Option::is_none)
+    }
+    pub fn is_configured(&self) -> bool {
+        !self.sources.is_empty()
+    }
+    pub fn messages(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                None => Some((i, "no sample")),
+                Some(Err(e)) => Some((i, e.as_str())),
+                _ => None,
+            })
+    }
+    pub fn matching<'a>(
+        &'a self,
+        endpoint: &'a str,
+        models: &'a [LoadedModel],
+    ) -> impl Iterator<Item = &'a Request> {
+        self.rows.iter().filter(move |r| {
+            r.endpoint.as_deref().map_or_else(
+                || served_model(r, models).is_some(),
+                |bound| bound == endpoint,
+            )
+        })
+    }
 }
 
-pub fn write_store(path: &Path, records: &[Request]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Stops in-flight shell commands when a dashboard or recorder exits normally.
+pub struct Task {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
     }
-    let mut out = String::new();
-    for request in records {
-        let line = serde_json::to_string(request)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        out.push_str(&line);
-        out.push('\n');
-    }
-    let tmp = path.with_extension("ndjson.tmp");
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, path)
 }
 
-/// Merge every request source (store file plus live collectors), deduplicated
-/// and newest-first, filtered to models served by the selected backend.
-pub fn merged_rows<'a>(
-    sources: &'a [Option<Result<Vec<Request>, String>>],
-    models: &'a [LoadedModel],
-) -> Vec<&'a Request> {
-    let mut seen = std::collections::HashSet::new();
-    let mut rows: Vec<&Request> = Vec::new();
-    for list in sources.iter().flatten().filter_map(|r| r.as_ref().ok()) {
-        for request in list.iter() {
-            if served_model(request, models).is_some() && seen.insert(fingerprint(request)) {
-                rows.push(request);
+fn start(
+    tx: SyncSender<Update>,
+    index: usize,
+    interval: Duration,
+    mut check: impl FnMut(&AtomicBool) -> Option<Data<Vec<Request>>> + Send + 'static,
+) -> Task {
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
+        while !cancelled.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            if let Some(result) = check(&cancelled) {
+                let mut update = Update::Gateway(index, Box::new(result));
+                // Bound pending updates without dropping completed rows.
+                loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match tx.try_send(update) {
+                        Ok(()) => break,
+                        Err(TrySendError::Disconnected(_)) => return,
+                        Err(TrySendError::Full(value)) => {
+                            update = value;
+                            thread::park_timeout(CANCEL_CHECK);
+                        }
+                    }
+                }
+            }
+            while let Some(left) = interval.checked_sub(started.elapsed()) {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::park_timeout(left);
             }
         }
-    }
-    rows.sort_by(|a, b| b.time.cmp(&a.time));
-    rows
-}
-
-#[derive(Deserialize)]
-pub struct Config {
-    pub command: String,
-    #[serde(default = "default_poll")]
-    pub poll_interval_secs: u64,
-    #[serde(default = "default_limit")]
-    pub max_rows: u64,
-}
-fn default_poll() -> u64 {
-    5
-}
-fn default_limit() -> u64 {
-    100
-}
-
-pub fn worker(tx: &Sender<crate::Update>, index: usize, config: &Config, api_key: Option<&str>) {
-    let interval = Duration::from_secs(config.poll_interval_secs.max(1));
-    let interval = Arc::new(AtomicU64::new(interval.as_millis() as u64));
-    let command = config.command.clone();
-    let api_key = api_key.map(str::to_owned);
-    let max_rows = config.max_rows.min(1000) as usize;
-    spawn_worker(tx.clone(), interval, move || {
-        crate::Update::Gateway(
-            index,
-            Box::new(
-                Request::poll(&command, api_key.as_deref())
-                    .map(|rows| rows.into_iter().rev().take(max_rows).collect()),
-            ),
-        )
     });
-}
-impl Request {
-    fn poll(command: &str, api_key: Option<&str>) -> crate::Data<Vec<Self>> {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .env_remove("LLMTOP_API_KEY")
-            .envs(api_key.into_iter().map(|key| ("LLMTOP_API_KEY", key)))
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!("request collector failed ({})", output.status));
-        }
-        let text = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-        crate::gateway::parse_rows(&text).map_err(|e| e.to_string())
+    Task {
+        stop,
+        thread: Some(thread),
     }
 }
-pub fn served_model<'a>(r: &Request, models: &'a [LoadedModel]) -> Option<&'a LoadedModel> {
-    let name = crate::gateway::model_names(&r.model)?;
-    models.iter().find(|m| m.id == name || m.id == r.model)
+
+pub fn watch(tx: &SyncSender<Update>, index: usize, path: PathBuf) -> Task {
+    let mut watcher = archive::Watcher::default();
+    start(tx.clone(), index, Duration::from_secs(2), move |_| {
+        watcher
+            .poll(&path)
+            .map_err(|e| format!("history archive: {e:#}"))
+            .transpose()
+    })
 }
+
+pub fn worker(
+    tx: &SyncSender<Update>,
+    index: usize,
+    config: &Gateway,
+    api_key: Option<&str>,
+    history_only: bool,
+) -> Task {
+    let interval = Duration::from_secs(config.poll_interval_secs.clamp(1, 60));
+    let command = config.command.clone();
+    let binding = config
+        .endpoint
+        .clone()
+        .or_else(|| history_only.then(|| config.name.clone()));
+    let api_key = api_key.map(str::to_owned);
+    let limit = config.max_rows.clamp(1, 1000) as usize;
+    start(tx.clone(), index, interval, move |cancelled| {
+        Some(
+            poll_command(
+                &command,
+                api_key.as_deref(),
+                binding.as_deref(),
+                limit,
+                COLLECTOR_TIMEOUT,
+                cancelled,
+            )
+            .map_err(|e| format!("{e:#}")),
+        )
+    })
+}
+
+fn wait_slice(deadline: Instant, cancelled: &AtomicBool) -> Result<Duration> {
+    ensure!(
+        !cancelled.load(Ordering::Relaxed),
+        "request collector stopped"
+    );
+    deadline
+        .checked_duration_since(Instant::now())
+        .map(|left| left.min(CANCEL_CHECK))
+        .context("request collector timed out")
+}
+
+fn read_command(
+    child: &mut Child,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let mut stdout = child.stdout.take().context("missing collector stdout")?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let wait = Timespec::try_from(wait_slice(deadline, cancelled)?)?;
+        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        match poll(&mut fds, Some(&wait)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            result => {
+                result?;
+            }
+        }
+        let n = stdout.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            bytes.len() + n <= MAX_COLLECTOR_BYTES,
+            "request collector exceeded 2 MiB of output"
+        );
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    loop {
+        let wait = wait_slice(deadline, cancelled)?;
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, bytes));
+        }
+        thread::park_timeout(wait.min(Duration::from_millis(10)));
+    }
+}
+
+fn poll_command(
+    command: &str,
+    api_key: Option<&str>,
+    binding: Option<&str>,
+    limit: usize,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Request>> {
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .env_remove("LLMTOP_API_KEY")
+        .envs(api_key.into_iter().map(|key| ("LLMTOP_API_KEY", key)))
+        .spawn()
+        .context("cannot run request collector")?;
+    let (status, bytes) = match read_command(&mut child, deadline, cancelled) {
+        Ok(result) => result,
+        Err(e) => {
+            // No successful wait/reap occurred: this is still our own child group.
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    ensure!(status.success(), "request collector failed ({status})");
+    let text =
+        std::str::from_utf8(&bytes).context("request collector output must be UTF-8 NDJSON")?;
+    let mut rows = BTreeSet::new();
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        if api_key.is_some_and(|key| line.contains(key)) {
+            bail!("request collector output contained its API key");
+        }
+        let mut row =
+            Request::parse(line).with_context(|| format!("collector record at line {}", i + 1))?;
+        row.endpoint = binding.map(str::to_owned);
+        rows.insert(row);
+        if rows.len() > limit {
+            rows.pop_first();
+        }
+    }
+    Ok(rows.into_iter().rev().collect())
+}
+
+pub fn served_model<'a>(r: &Request, models: &'a [LoadedModel]) -> Option<&'a LoadedModel> {
+    let alias = crate::gateway::model_name(&r.model);
+    models
+        .iter()
+        .find(|m| m.id == r.model)
+        .or_else(|| models.iter().find(|m| m.id == alias))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn collector_is_explicit_and_can_be_disabled() {
-        let empty = Request::poll("true", None).unwrap();
-        assert!(empty.is_empty());
-        let rows = Request::poll("printf '%s\\n' '{\"time\":\"2026-01-01T00:00:00Z\", \"model\":\"local-model\", \"app\":\"desktop\"}'", None).unwrap();
-        assert_eq!(rows[0].app(), Some("desktop"));
-        assert!(Request::poll("false", None).is_err());
+
+    fn run(command: &str, key: Option<&str>) -> Result<Vec<Request>> {
+        poll_command(
+            command,
+            key,
+            Some("local"),
+            1,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+        )
     }
+
     #[test]
-    fn credentials_are_environment_only_and_not_in_command() {
-        // An empty collector output is valid; the key is supplied through the
-        // environment rather than the command line.
+    fn accepts_recent_metadata_independent_of_input_order() {
+        assert!(run("true", None).unwrap().is_empty());
+        let rows = run("printf '%s\\n' '{\"time\":\"2026-01-01T10:00:00Z\",\"model\":\"local-model\",\"app\":\"desktop\"}' '{\"time\":\"2026-01-01T09:00:00Z\",\"model\":\"local-model\"}'", None).unwrap();
+        assert_eq!(rows[0].app(), Some("desktop"));
+        assert_eq!(rows[0].endpoint.as_deref(), Some("local"));
+        assert!(run("false", None).is_err());
+    }
+
+    #[test]
+    fn passes_a_test_credential_only_as_environment() {
         assert!(
-            Request::poll(
-                "printf '%s\\n' '{\"time\":\"2026-01-01T00:00:00Z\", \"model\":\"local\"}'",
-                None
+            run(
+                "test \"$LLMTOP_API_KEY\" = fixture-credential",
+                Some("fixture-credential")
             )
             .is_ok()
         );
+        assert!(run("test -z \"${LLMTOP_API_KEY+x}\"", None).is_ok());
+    }
+
+    #[test]
+    fn a_long_running_collector_is_stopped() {
+        let err = poll_command(
+            "sleep 30",
+            None,
+            None,
+            1,
+            Duration::from_millis(40),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 }

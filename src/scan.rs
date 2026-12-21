@@ -1,56 +1,47 @@
-//! Device discovery: probe loopback for known inference engines and produce a
-//! portable config. Nothing here is host-specific; candidates are generic.
+//! Unauthenticated HTTP discovery driven by engine fingerprints, not port guesses.
+use crate::{engine::Engine, http, sources};
+use anyhow::{Context, Result, ensure};
+use reqwest::{Url, blocking::Client};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
+    io::Write,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
-use reqwest::blocking::Client;
-use serde::Deserialize;
+const PORTS: &[u16] = &[11434, 8000, 8001, 8080, 30000];
+const MAX_PORTS: usize = 64;
+const PROBE_BYTES: usize = 512 * 1024;
 
-use crate::engine::Engine;
-
-/// Generic candidate ports for common local inference stacks. Always probed
-/// in addition to whatever the device is actually listening on.
-pub const PORTS: &[u16] = &[11434, 8000, 8001, 8080, 30000];
-
-/// Ports of sockets in LISTEN state on this device.
-/// Linux reads /proc/net/tcp{,6}; other platforms fall back to nothing and
-/// the static candidate list is used.
-pub fn listen_ports() -> Vec<u16> {
+fn listen_ports() -> BTreeSet<u16> {
     #[cfg(target_os = "linux")]
     {
-        let mut ports = BTreeSet::new();
-        for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            if let Ok(content) = std::fs::read_to_string(file) {
-                ports.extend(parse_proc_net_tcp(&content));
-            }
-        }
-        ports.into_iter().collect()
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+            .into_iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|text| parse_proc_net_tcp(&text))
+            .collect()
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
-    }
+    BTreeSet::new()
 }
 
-/// Pure parser for /proc/net/tcp lines; `st` 0A is LISTEN, local_address is
-/// HEX_IP:HEX_PORT.
-pub fn parse_proc_net_tcp(content: &str) -> Vec<u16> {
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_tcp(content: &str) -> Vec<u16> {
     content
         .lines()
         .skip(1)
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (local, state) = (fields.get(1)?, fields.get(3)?);
-            if *state != "0A" {
+            let mut fields = line.split_whitespace();
+            let local = fields.nth(1)?;
+            let state = fields.nth(1)?;
+            if state != "0A" {
                 return None;
             }
-            let port = local.split_once(':')?.1;
-            u16::from_str_radix(port, 16).ok()
+            u16::from_str_radix(local.split_once(':')?.1, 16).ok()
         })
         .collect()
 }
@@ -62,50 +53,38 @@ pub struct Found {
     pub url: String,
     pub model: Option<String>,
 }
-
-impl Engine {
-    /// Lowercase identifier used in config files.
-    pub fn slug(&self) -> &'static str {
-        match self {
-            Engine::Vllm => "vllm",
-            Engine::Sglang => "sglang",
-            Engine::Ollama => "ollama",
-            Engine::Omlx => "omlx",
+impl Found {
+    pub fn to_endpoint(&self) -> sources::Endpoint {
+        sources::Endpoint {
+            name: self.name.clone(),
+            engine: self.engine.slug().to_owned(),
+            url: self.url.clone(),
+            api_key_file: None,
         }
     }
 }
 
-/// Pure detection: engine identity comes from metric name prefixes only.
-/// Repeated lines of the same engine are normal; two *different* engines in
-/// one response means the endpoint is ambiguous and gets no identity.
-pub fn detect_engine(body: &str) -> Option<Engine> {
-    let mut found: Option<Engine> = None;
-    for line in body.lines() {
-        let prefix = if line.starts_with("vllm:") {
-            Engine::Vllm
-        } else if line.starts_with("sglang:") {
-            Engine::Sglang
-        } else if line.starts_with("ollama_") {
-            Engine::Ollama
-        } else {
-            continue;
-        };
-        match found {
-            None => found = Some(prefix),
-            Some(other) if other != prefix => return None,
-            _ => {}
-        }
-    }
-    found
+fn detect_engine(body: &str) -> Option<Engine> {
+    let mut engines = body
+        .lines()
+        .filter_map(|line| Engine::from_metric(line.trim_start()));
+    let first = engines.next()?;
+    engines.all(|engine| engine == first).then_some(first)
 }
 
-/// oMLX has no Prometheus endpoint; its admin UI identifies itself.
-pub fn detect_omlx(body: &str) -> Option<Engine> {
-    body.to_lowercase().contains("omlx").then_some(Engine::Omlx)
+fn detect_omlx(body: &str) -> bool {
+    let page = body.to_ascii_lowercase();
+    let Some((_, rest)) = page.split_once("<title>") else {
+        return false;
+    };
+    rest.split_once("</title>").is_some_and(|(title, _)| {
+        let title = title.trim();
+        title == "omlx" || title.starts_with("omlx ")
+    })
 }
 
 #[derive(Deserialize)]
-struct Models {
+struct ModelList {
     data: Vec<Model>,
 }
 #[derive(Deserialize)]
@@ -118,167 +97,179 @@ struct OllamaModels {
 }
 #[derive(Deserialize)]
 struct OllamaModel {
-    #[serde(rename = "name")]
-    id: String,
+    name: String,
 }
 
-fn first_model(client: &Client, url: &str, engine: Engine) -> Option<String> {
-    match engine {
-        Engine::Ollama => {
-            let v: OllamaModels = client
-                .get(format!("{url}/api/ps"))
-                .send()
-                .ok()?
-                .json()
-                .ok()?;
-            v.models.into_iter().next().map(|m| m.id)
-        }
-        Engine::Vllm | Engine::Sglang | Engine::Omlx => {
-            let v: Models = client
-                .get(format!("{url}/v1/models"))
-                .send()
-                .ok()?
-                .json()
-                .ok()?;
-            v.data.into_iter().next().map(|m| m.id)
-        }
+fn get(client: &Client, url: &Url, path: &str, limit: usize) -> Option<Vec<u8>> {
+    let response = client.get(url.join(path).ok()?).send().ok()?;
+    response
+        .status()
+        .is_success()
+        .then(|| http::body(response, limit).ok())
+        .flatten()
+}
+
+fn first_model(client: &Client, url: &Url, engine: Engine) -> Option<String> {
+    if engine == Engine::Ollama {
+        let bytes = get(client, url, "api/ps", http::JSON_BYTES)?;
+        let list: OllamaModels = serde_json::from_slice(&bytes).ok()?;
+        list.models.into_iter().next().map(|m| m.name)
+    } else {
+        let bytes = get(client, url, "v1/models", http::JSON_BYTES)?;
+        let list: ModelList = serde_json::from_slice(&bytes).ok()?;
+        list.data.into_iter().next().map(|m| m.id)
     }
 }
 
-fn probe(client: &Client, host: &str, port: u16, timeout: Duration) -> Option<Found> {
-    let url = format!("http://{host}:{port}");
-    if let Ok(resp) = client.get(format!("{url}/metrics")).timeout(timeout).send()
-        && resp.status().is_success()
-        && let Ok(body) = resp.text()
-        && let Some(engine) = detect_engine(&body)
-    {
-        return Some(Found {
-            name: format!("{}-{}", engine.slug(), port),
-            engine,
-            url: url.clone(),
-            model: first_model(client, &url, engine),
-        });
-    }
-    let resp = client
-        .get(format!("{url}/admin/"))
-        .timeout(timeout)
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().ok()?;
-    let engine = detect_omlx(&body)?;
+fn probe(client: &Client, url: &Url, port: u16) -> Option<Found> {
+    let metrics = get(client, url, "metrics", PROBE_BYTES);
+    let engine = metrics
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(detect_engine)
+        .or_else(|| {
+            ["admin", "admin/", "admin/login"]
+                .iter()
+                .any(|path| {
+                    get(client, url, path, PROBE_BYTES)
+                        .is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok_and(detect_omlx))
+                })
+                .then_some(Engine::Omlx)
+        })?;
     Some(Found {
-        name: format!("{}-{}", engine.slug(), port),
+        name: format!("{}-{port}", engine.slug()),
         engine,
-        model: first_model(client, &url, engine),
-        url,
+        url: url.as_str().trim_end_matches('/').to_owned(),
+        model: first_model(client, url, engine),
     })
 }
 
-/// Scan listening ports (plus the static candidates) in parallel.
-/// Returns results sorted by port.
-pub fn scan(host: &str, timeout: Duration) -> Vec<Found> {
-    let mut ports: BTreeSet<u16> = PORTS.iter().copied().collect();
-    ports.extend(listen_ports());
-    let client = Client::builder()
-        .user_agent(concat!("llmtop/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("client");
-    let mut handles = Vec::new();
-    for &port in ports.iter().take(64) {
-        let client = client.clone();
-        let host = host.to_owned();
-        handles.push(thread::spawn(move || probe(&client, &host, port, timeout)));
-    }
-    let mut found: Vec<Found> = handles
-        .into_iter()
-        .filter_map(|h| h.join().ok().flatten())
-        .collect();
-    found.sort_by(|a, b| a.url.cmp(&b.url));
-    found
+fn base_url(host: &str) -> Result<Url> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let authority = if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        format!("[{ip}]")
+    } else {
+        ensure!(
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')),
+            "--host must be a hostname or IP address, without a scheme, port or path"
+        );
+        host.to_owned()
+    };
+    Ok(Url::parse(&format!("http://{authority}"))?)
 }
 
-/// Default config location: $XDG_CONFIG_HOME/llmtop/config.toml or ~/.config/...
+pub fn scan(host: &str, explicit_ports: &[u16], timeout: Duration) -> Result<Vec<Found>> {
+    let base = base_url(host)?;
+    let mut ports: BTreeSet<u16> = if explicit_ports.is_empty() {
+        let mut ports: BTreeSet<_> = PORTS.iter().copied().collect();
+        if base.host_str().is_some_and(http::is_loopback) {
+            let extra = listen_ports();
+            let room = MAX_PORTS - ports.len();
+            let extra: Vec<_> = extra.difference(&ports).copied().take(room).collect();
+            ports.extend(extra);
+        }
+        ports
+    } else {
+        explicit_ports.iter().copied().collect()
+    };
+    ensure!(
+        !ports.remove(&0) && ports.len() <= MAX_PORTS,
+        "specify up to {MAX_PORTS} nonzero ports"
+    );
+    let client = http::client(timeout)?;
+    let handles: Vec<_> = ports
+        .into_iter()
+        .map(|port| {
+            let mut url = base.clone();
+            url.set_port(Some(port)).expect("validated HTTP URL");
+            let client = client.clone();
+            thread::spawn(move || probe(&client, &url, port))
+        })
+        .collect();
+    Ok(handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect())
+}
+
 pub fn config_path() -> Option<PathBuf> {
     crate::settings::xdg_path("config.toml")
 }
 
-pub fn render_config(found: &[Found]) -> String {
-    let mut out = String::from(
-        "# Generated by `llmtop scan`. Edit or replace freely; llmtop reads this\n\
-         # file automatically when no --config or --endpoint is given.\n",
-    );
-    for f in found {
-        out.push_str("\n[[endpoints]]\n");
-        out.push_str(&format!("name = \"{}\"\n", f.name));
-        out.push_str(&format!("engine = \"{}\"\n", f.engine.slug()));
-        out.push_str(&format!("url = \"{}\"\n", f.url));
-        if let Some(model) = &f.model {
-            out.push_str(&format!("# model: {model}\n"));
-        }
+fn render_config(found: &[Found]) -> Result<String> {
+    #[derive(Serialize)]
+    struct Output {
+        endpoints: Vec<sources::Endpoint>,
     }
-    out
+    let body = toml::to_string_pretty(&Output {
+        endpoints: found.iter().map(Found::to_endpoint).collect(),
+    })?;
+    Ok(format!(
+        "# Generated by `llmtop scan`. No credentials or collector commands are written.\n{body}"
+    ))
 }
 
-pub fn write_config(found: &[Found], path: &Path, force: bool) -> Result<()> {
-    anyhow::ensure!(!found.is_empty(), "no engines detected; config not written");
-    if path.exists() && !force {
-        bail!(
-            "{} already exists; use --force to overwrite",
-            path.display()
-        );
+fn write_config(found: &[Found], path: &Path, force: bool) -> Result<()> {
+    ensure!(!found.is_empty(), "no engines detected; config not written");
+    let parent = path.parent().context("missing config directory")?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(render_config(found)?.as_bytes())?;
+    if force {
+        temp.persist(path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+    } else {
+        if let Err(e) = temp.persist_noclobber(path) {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::bail!(
+                    "{} already exists; use --force to replace it",
+                    path.display()
+                );
+            }
+            return Err(e).with_context(|| format!("cannot create {}", path.display()));
+        }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    std::fs::write(path, render_config(found))
-        .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
 
-pub fn run(host: &str, write: bool, force: bool, json: bool) -> Result<()> {
-    let started = Instant::now();
-    let found = scan(host, Duration::from_millis(700));
+pub fn run(host: &str, ports: &[u16], write: bool, force: bool, json: bool) -> Result<()> {
+    let found = scan(host, ports, Duration::from_millis(700))?;
     if json {
-        let items = found
+        let items: Vec<_> = found
             .iter()
-            .map(|f| serde_json::json!({
-                "name": f.name, "engine": format!("{}", f.engine), "url": f.url, "model": f.model,
-            }))
-            .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&items).unwrap_or_default()
-        );
+            .map(|f| {
+                serde_json::json!({
+                    "name": f.name, "engine": f.engine.slug(), "url": f.url, "model": f.model,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
     } else if found.is_empty() {
         println!(
-            "No Ollama/vLLM/SGLang engines detected on {host} ({} ms).",
-            started.elapsed().as_millis()
+            "No supported engines detected on {}.",
+            crate::ui::safe(host)
         );
     } else {
-        println!("Detected {} engine(s) on {host}:", found.len());
         for f in &found {
             println!(
-                "  {:<7} {}  {}",
+                "{:<7} {}  model: {}",
                 f.engine,
                 f.url,
-                f.model
-                    .as_deref()
-                    .map_or_else(|| "model: —".into(), |m| format!("model: {m}"))
+                crate::ui::safe(f.model.as_deref().unwrap_or("—"))
             );
         }
     }
     if write {
         let path = config_path()
-            .context("cannot determine config directory (set XDG_CONFIG_HOME or HOME)")?;
-        match write_config(&found, &path, force) {
-            Ok(()) => println!("Wrote {}", path.display()),
-            Err(e) => eprintln!("{e:#}"),
-        }
+            .context("cannot determine config directory; set HOME or XDG_CONFIG_HOME")?;
+        write_config(&found, &path, force)?;
+        eprintln!("Wrote {}", path.display());
     }
     Ok(())
 }
@@ -288,96 +279,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_each_engine_from_metric_prefixes() {
-        assert_eq!(
-            detect_engine("vllm:num_requests_running 1\n"),
-            Some(Engine::Vllm)
-        );
-        assert_eq!(
-            detect_engine("sglang:num_running_reqs 2\n"),
-            Some(Engine::Sglang)
-        );
-        assert_eq!(
-            detect_engine("ollama_requests_running_total 1\n"),
-            Some(Engine::Ollama)
-        );
-        assert_eq!(detect_engine("# HELP foo\nfoo_requests_total 2\n"), None);
-        assert_eq!(detect_engine("vllm:a 1\nsglang:b 2\n"), None); // ambiguous
-    }
-
-    #[test]
-    fn detects_omlx_from_admin_page() {
-        assert_eq!(
-            detect_omlx("<html><title>oMLX</title> admin</html>"),
-            Some(Engine::Omlx)
-        );
-        assert_eq!(detect_omlx("<html>some other server</html>"), None);
-    }
-
-    #[test]
-    fn repeated_lines_of_one_engine_are_not_ambiguous() {
-        // Real metric bodies contain hundreds of lines of the same engine.
-        let body = "sglang:num_running_reqs 0\nsglang:num_queue_reqs 0\nsglang:token_usage 0.1\n";
-        assert_eq!(detect_engine(body), Some(Engine::Sglang));
+    fn detects_unambiguous_engine_fingerprints() {
+        for (metrics, engine) in [
+            ("vllm:a 1\nvllm:b 2", Engine::Vllm),
+            ("sglang:num_running_reqs 2", Engine::Sglang),
+            ("ollama_requests_running_total 1", Engine::Ollama),
+        ] {
+            assert_eq!(detect_engine(metrics), Some(engine));
+        }
+        assert_eq!(detect_engine("foo 2"), None);
+        assert_eq!(detect_engine("vllm:a 1\nsglang:b 2"), None);
+        assert!(detect_omlx("<html><title>oMLX - Dashboard</title></html>"));
+        assert!(!detect_omlx("<title>Status</title> mentions oMLX"));
     }
 
     #[test]
     fn parses_listening_ports_from_proc_net() {
-        let content = "  sl  local_address rem_address   st tx_queue rx_queue\n\
-            0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 (sk_inode)\n\
-            1: 0100007F:0BB8 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 999 1 (sk_inode)\n\
-            2: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 (sk_inode)\n";
-        // 0x1F40 = 8000, 0x0BB8 = 3000 (ESTABLISHED, skipped), 0x1F90 = 8080.
-        assert_eq!(parse_proc_net_tcp(content), vec![8000, 8080]);
+        let content = "header\n0: 0100007F:1F40 00000000:0000 0A rest\n1: 0100007F:0BB8 00000000:0000 01 rest\n2: 00000000:1F90 00000000:0000 0A rest";
+        assert_eq!(parse_proc_net_tcp(content), [8000, 8080]);
     }
 
     #[test]
-    fn rendered_config_round_trips() {
-        let found = vec![Found {
+    fn host_is_an_authority_without_a_port() {
+        for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+            assert!(base_url(host).is_ok());
+        }
+        for host in ["localhost:8000", "http://localhost", "localhost/path"] {
+            assert!(base_url(host).is_err());
+        }
+    }
+
+    #[test]
+    fn config_round_trip_and_no_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let found = [Found {
             name: "ollama-11434".into(),
             engine: Engine::Ollama,
             url: "http://127.0.0.1:11434".into(),
-            model: Some("llama3".into()),
+            model: Some("not persisted".into()),
         }];
-        let text = render_config(&found);
-        let parsed: crate::sources::Config = toml::from_str(&text).unwrap();
-        assert_eq!(parsed.endpoints.len(), 1);
-        assert_eq!(parsed.endpoints[0].engine, "ollama");
-        assert_eq!(parsed.endpoints[0].url, "http://127.0.0.1:11434");
-    }
-
-    #[test]
-    fn write_config_respects_existing_file() {
-        let dir = std::env::temp_dir().join(format!("llmtop-scan-test-{}", std::process::id()));
-        let path = dir.join("config.toml");
-        let _ = std::fs::remove_dir_all(&dir);
-        let found = vec![Found {
-            name: "vllm-8000".into(),
-            engine: Engine::Vllm,
-            url: "http://127.0.0.1:8000".into(),
-            model: None,
-        }];
-        write_config(&found, &path, false).unwrap();
-        assert!(path.exists());
-        // Second write without --force must fail.
+        assert!(write_config(&[], &path, true).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, "keep this").unwrap();
         assert!(write_config(&found, &path, false).is_err());
-        // With --force it succeeds.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep this");
         write_config(&found, &path, true).unwrap();
-        // Empty detection never writes.
-        let empty_dir =
-            std::env::temp_dir().join(format!("llmtop-scan-empty-{}", std::process::id()));
-        assert!(write_config(&[], &empty_dir.join("config.toml"), false).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod live {
-    use super::*;
-    #[test]
-    #[ignore]
-    fn live_scan_finds_local_engines() {
-        let found = scan("127.0.0.1", Duration::from_millis(1500));
-        assert!(!found.is_empty(), "live scan found nothing");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("not persisted")
+        );
+        let config = sources::read_config(&path).unwrap();
+        assert_eq!(config.endpoints[0].engine, "ollama");
+        assert_eq!(config.endpoints[0].url, "http://127.0.0.1:11434");
     }
 }

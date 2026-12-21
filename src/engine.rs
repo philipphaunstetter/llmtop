@@ -1,15 +1,16 @@
-//! Read-only Ollama, vLLM and SGLang metrics adapters.
+//! Read-only Ollama, vLLM, SGLang and oMLX metrics adapters.
+use crate::http;
 use anyhow::{Context, Result, bail};
 use prometheus_parse::{Scrape, Value};
 use reqwest::{
-    Url,
+    StatusCode, Url,
     blocking::{Client, Response},
-    redirect::Policy,
+    header::{AUTHORIZATION, HeaderValue},
 };
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader},
+    io::BufRead,
     time::{Duration, Instant},
 };
 
@@ -19,6 +20,26 @@ pub enum Engine {
     Sglang,
     Ollama,
     Omlx,
+}
+impl Engine {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::Ollama => "ollama",
+            Self::Omlx => "omlx",
+        }
+    }
+
+    pub fn from_metric(name: &str) -> Option<Self> {
+        [
+            ("vllm:", Self::Vllm),
+            ("sglang:", Self::Sglang),
+            ("ollama_", Self::Ollama),
+        ]
+        .into_iter()
+        .find_map(|(prefix, engine)| name.starts_with(prefix).then_some(engine))
+    }
 }
 impl std::fmt::Display for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -111,12 +132,13 @@ pub struct LoadedModel {
     pub id: String,
     pub max_model_len: Option<u64>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Sample {
     pub models: Vec<LoadedModel>,
     pub running: Option<f64>,
     pub queued: Option<f64>,
     pub kv_fraction: Option<f64>,
+    pub model_memory: Option<(u64, Option<u64>)>,
     pub used_tokens: Option<u64>,
     pub pool_tokens: Option<u64>,
     pub input_tps: Option<f64>,
@@ -134,9 +156,9 @@ struct Counter {
 }
 impl Counter {
     fn delta(&self, prev: &Self, at: Instant, prev_at: Instant) -> Option<f64> {
-        let (a, b) = (self.value?, prev.value?);
-        let secs = at.duration_since(prev_at).as_secs_f64();
-        Some(a.saturating_sub(b) as f64 / secs)
+        let change = self.value?.checked_sub(prev.value?)?;
+        let secs = at.checked_duration_since(prev_at)?.as_secs_f64();
+        (secs > 0.0).then(|| change as f64 / secs)
     }
 }
 #[derive(Clone, Debug)]
@@ -147,10 +169,7 @@ pub struct Metrics {
 }
 impl Metrics {
     fn parse(reader: impl BufRead, at: Instant) -> Result<Self> {
-        let lines = BufReader::new(reader)
-            .lines()
-            .map(|line| line.map_err(std::io::Error::other));
-        let scrape = Scrape::parse(lines).context("invalid Prometheus scrape")?;
+        let scrape = Scrape::parse(reader.lines()).context("invalid Prometheus scrape")?;
         Ok(Self {
             scrape,
             engine: None,
@@ -204,39 +223,25 @@ impl Metrics {
         out.values().copied().reduce(combine).and_then(finite)
     }
     fn histogram(&self, name: &str) -> (Option<u64>, Option<f64>) {
-        let count = self.counter(&format!("{name}_count"), None).value;
+        let count = self
+            .gauge(&format!("{name}_count"), |a, b| a + b)
+            .and_then(integer);
         let sum = self.gauge(&format!("{name}_sum"), |a, b| a + b);
         (count, sum)
     }
     fn detect(samples: &[prometheus_parse::Sample]) -> Option<Engine> {
-        let has = |p: &str| samples.iter().any(|s| s.metric.starts_with(p));
-        if has("vllm:") {
-            Some(Engine::Vllm)
-        } else if has("sglang:") {
-            Some(Engine::Sglang)
-        } else if has("ollama_") {
-            Some(Engine::Ollama)
-        } else {
-            None
-        }
+        let mut engines = samples
+            .iter()
+            .filter_map(|s| Engine::from_metric(&s.metric));
+        let first = engines.next()?;
+        engines.all(|engine| engine == first).then_some(first)
     }
     fn sample(&self, models: &[LoadedModel], previous: Option<&Metrics>, at: Instant) -> Sample {
         let engine = self.engine.expect("engine detected during parse");
         let mut out = Sample {
             models: models.to_vec(),
-            running: None,
-            queued: None,
-            kv_fraction: None,
-            used_tokens: None,
-            pool_tokens: None,
-            input_tps: None,
-            output_tps: None,
-            mean_input: None,
-            mean_output: None,
-            mean_ttft: None,
-            mean_e2e: None,
-            completions: None,
             token_source: "engine metrics",
+            ..Default::default()
         };
         match engine {
             Engine::Vllm => {
@@ -293,15 +298,29 @@ impl Metrics {
                     at,
                     previous.map_or(at, |p| p.at),
                 );
-                out.mean_input = hist_mean(self.histogram("vllm:request_prompt_tokens"));
-                out.mean_output = hist_mean(self.histogram("vllm:request_generation_tokens"));
-                out.mean_ttft = hist_mean(self.histogram("sglang:ttft_seconds"));
+                out.token_source = "scheduler counters (uncached prefill / decode)";
+                if out.input_tps.is_none()
+                    && out.output_tps.is_none()
+                    && let Some(prev) = previous
+                {
+                    let delta = |name| {
+                        self.counter(name, None)
+                            .delta(&prev.counter(name, None), at, prev.at)
+                    };
+                    out.input_tps = delta("sglang:prompt_tokens_total");
+                    out.output_tps = delta("sglang:generation_tokens_total");
+                    out.token_source = "request token counters";
+                }
+                out.mean_input = hist_mean(self.histogram("sglang:prompt_tokens_histogram"));
+                out.mean_output = hist_mean(self.histogram("sglang:generation_tokens_histogram"));
+                out.mean_ttft = hist_mean(self.histogram("sglang:time_to_first_token_seconds"))
+                    .or_else(|| hist_mean(self.histogram("sglang:ttft_seconds")));
                 out.mean_e2e = hist_mean(self.histogram("sglang:e2e_request_latency_seconds"));
                 out.completions = self
-                    .counter("sglang:num_completed_reqs", None)
+                    .counter("sglang:num_requests_total", None)
+                    .override_counter(self.counter("sglang:num_completed_reqs", None))
                     .value
                     .map(|n| n as f64);
-                out.token_source = "scheduler counters";
             }
             Engine::Ollama => {
                 out.running = self.gauge("ollama_requests_running_total", |a, b| a.max(b));
@@ -352,12 +371,7 @@ impl Counter {
     }
 }
 fn rate(now: &Counter, prev: Option<Counter>, at: Instant, prev_at: Instant) -> Option<f64> {
-    let prev = prev?;
-    match (now.value, prev.value) {
-        (Some(a), Some(b)) if a == b => Some(0.0),
-        (Some(_), Some(_)) => now.delta(&prev, at, prev_at),
-        _ => None,
-    }
+    now.delta(&prev?, at, prev_at)
 }
 fn hist_mean(value: (Option<u64>, Option<f64>)) -> Option<f64> {
     let (count, sum) = value;
@@ -371,39 +385,32 @@ fn hist_mean(value: (Option<u64>, Option<f64>)) -> Option<f64> {
     }
 }
 
-/// Polls metrics at most once every two seconds. Engine selection is explicit.
+/// Each HTTP request has a two-second deadline. Engine selection is explicit.
 pub struct Collector {
     endpoint: Endpoint,
     client: Client,
-    api_key: Option<String>,
+    auth: Option<HeaderValue>,
     previous: Option<Metrics>,
-    omlx_prev: Option<(u64, u64, u64, Instant)>,
+    omlx_prev: Option<(OmlxStats, Instant)>,
+    omlx_admin_fallback: bool,
     models_at: Option<Instant>,
     models: Vec<LoadedModel>,
 }
 impl Collector {
-    pub fn new(endpoint: Endpoint) -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(concat!("llmtop/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(2))
-            .redirect(Policy::none())
-            .build()?;
+    pub fn new(endpoint: Endpoint, api_key: Option<&str>) -> Result<Self> {
+        let auth = api_key
+            .map(|key| http::bearer(endpoint.url(), key))
+            .transpose()?;
         Ok(Self {
             endpoint,
-            client,
-            api_key: None,
+            client: http::client(Duration::from_secs(2))?,
+            auth,
             previous: None,
             omlx_prev: None,
+            omlx_admin_fallback: false,
             models_at: None,
             models: Vec::new(),
         })
-    }
-    pub fn with_api_key(mut self, api_key: Option<&str>) -> Self {
-        self.api_key = api_key.map(str::to_owned);
-        self
-    }
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
     }
     pub fn name(&self) -> &str {
         &self.endpoint.name
@@ -416,47 +423,57 @@ impl Collector {
             return self.poll_omlx();
         }
         let at = Instant::now();
-        let reader = self.scrape()?;
-        let mut metrics = Metrics::parse(reader, at)?;
+        let metrics = self.fetch("metrics")?;
+        if self.endpoint.engine == Engine::Ollama && metrics.status() == StatusCode::NOT_FOUND {
+            if self
+                .models_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                self.models = self.ollama_loaded()?;
+                self.models_at = Some(at);
+            }
+            self.previous = None;
+            return Ok(Sample {
+                models: self.models.clone(),
+                token_source: "Ollama /api/ps (models only)",
+                ..Default::default()
+            });
+        }
+        let bytes = http::body(Self::check_status(metrics, "metrics")?, http::METRICS_BYTES)?;
+        let mut metrics = Metrics::parse(bytes.as_slice(), at)?;
         let engine = Metrics::detect(&metrics.scrape.samples)
-            .or(Some(self.endpoint.engine))
-            .context("endpoint returned a recognized engine's metrics")?;
+            .context("no unambiguous supported metrics returned")?;
         metrics.engine = Some(engine);
         anyhow::ensure!(
             engine == self.endpoint.engine,
             "configured {} metrics did not match scrape",
             self.endpoint.engine
         );
-        let previous = self.previous.take();
-        self.refresh_models(at)?;
-        let sample = metrics.sample(&self.models, previous.as_ref(), at);
+        self.refresh_models(at);
+        let sample = metrics.sample(&self.models, self.previous.as_ref(), at);
         self.previous = Some(metrics);
         Ok(sample)
     }
-    fn refresh_models(&mut self, at: Instant) -> Result<()> {
+    fn refresh_models(&mut self, at: Instant) {
         if self
             .models_at
             .is_some_and(|t| at.duration_since(t) < Duration::from_secs(30))
         {
-            return Ok(());
+            return;
         }
         self.models_at = Some(at);
-        // Model lists are best-effort: an engine without /v1/models or
-        // /api/ps still reports useful metrics. Keep the previous list.
+        // Model metadata is best-effort; do not corrupt an active terminal with logs.
         let loaded = if self.endpoint.engine == Engine::Ollama {
             self.ollama_loaded()
         } else {
             self.v1_loaded()
         };
-        match loaded {
-            Ok(models) => self.models = models,
-            Err(e) => eprintln!("model list unavailable: {e:#}"),
+        if let Ok(models) = loaded {
+            self.models = models;
         }
-        Ok(())
     }
     fn v1_loaded(&self) -> Result<Vec<LoadedModel>> {
-        let url = self.endpoint.url.join("v1/models")?;
-        let response: Models = self.json(&url)?;
+        let response: Models = self.json("v1/models")?;
         Ok(response
             .data
             .into_iter()
@@ -467,8 +484,7 @@ impl Collector {
             .collect())
     }
     fn ollama_loaded(&self) -> Result<Vec<LoadedModel>> {
-        let url = self.endpoint.url.join("api/ps")?;
-        let response: OllamaModels = self.json(&url)?;
+        let response: OllamaModels = self.json("api/ps")?;
         Ok(response
             .models
             .into_iter()
@@ -478,33 +494,32 @@ impl Collector {
             })
             .collect())
     }
-    fn scrape(&self) -> Result<BufReader<std::io::Cursor<Vec<u8>>>> {
-        let url = self.endpoint.url.join("metrics")?;
-        let response = self.get(&url)?;
-        let bytes = response.bytes()?;
-        if bytes.len() > 8 * 1024 * 1024 {
-            bail!("metrics response exceeded 8 MiB")
+    fn fetch(&self, path: &str) -> Result<Response> {
+        let mut request = self.client.get(self.endpoint.url.join(path)?);
+        if let Some(value) = &self.auth {
+            request = request.header(AUTHORIZATION, value.clone());
         }
-        Ok(BufReader::new(std::io::Cursor::new(bytes.to_vec())))
+        request.send().map_err(|e| e.without_url().into())
     }
-    fn get(&self, url: &Url) -> Result<Response> {
-        let mut request = self.client.get(url.clone());
-        if let Some(key) = &self.api_key
-            && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
-        {
-            request = request.header(reqwest::header::AUTHORIZATION, value);
-        }
-        let response = request.send()?;
+    fn check_status(response: Response, path: &str) -> Result<Response> {
         anyhow::ensure!(
             response.status().is_success(),
-            "{} returned HTTP {}",
-            url,
+            "{path} returned HTTP {}",
             response.status()
         );
         Ok(response)
     }
-    fn json<T: serde::de::DeserializeOwned>(&self, url: &Url) -> Result<T> {
-        Ok(self.get(url)?.json()?)
+    fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Self::decode(Self::check_status(self.fetch(path)?, path)?)
+    }
+    fn decode<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+        serde_json::from_slice(&http::body(response, http::JSON_BYTES)?).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid engine JSON (line {}, column {})",
+                e.line(),
+                e.column()
+            )
+        })
     }
 }
 #[derive(Deserialize)]
@@ -522,98 +537,109 @@ struct OllamaModels {
 }
 #[derive(Deserialize)]
 struct OllamaLoadedModel {
+    #[serde(rename = "name")]
     id: String,
     max_model_len: Option<u64>,
 }
-/// oMLX admin API payloads (metadata only; no prompts or responses).
-#[derive(Deserialize)]
-struct Activity {
-    #[serde(default)]
-    active_models: ActivityModels,
-}
+/// Older oMLX builds put gauges under `active_models` in the admin API.
 #[derive(Deserialize, Default)]
-struct ActivityModels {
-    #[serde(default)]
+struct OmlxActivity {
     total_active_requests: Option<u64>,
-    #[serde(default)]
     total_waiting_requests: Option<u64>,
-    #[serde(default)]
     model_memory_used: Option<u64>,
-    #[serde(default)]
     model_memory_max: Option<u64>,
 }
-#[derive(Deserialize, Default)]
-struct Stats {
+#[derive(Deserialize)]
+struct OmlxStats {
+    active_requests: Option<u64>,
+    waiting_requests: Option<u64>,
+    model_memory_used: Option<u64>,
+    model_memory_max: Option<u64>,
     #[serde(default)]
-    total_prompt_tokens: u64,
-    #[serde(default)]
-    total_completion_tokens: u64,
-    #[serde(default)]
-    total_requests: u64,
+    active_models: OmlxActivity,
+    total_prompt_tokens: Option<u64>,
+    total_completion_tokens: Option<u64>,
+    total_requests: Option<u64>,
+    uptime_seconds: Option<f64>,
 }
 impl Collector {
-    /// oMLX has no Prometheus endpoint; poll its admin stats instead.
     fn poll_omlx(&mut self) -> Result<Sample> {
         let at = Instant::now();
-        let activity_url = self.endpoint.url.join("admin/api/activity")?;
-        let stats_url = self.endpoint.url.join("admin/api/stats")?;
-        let activity: Activity = self.json(&activity_url)?;
-        let stats: Stats = self.json(&stats_url)?;
-        self.refresh_models(at)?;
-        let running = activity
-            .active_models
-            .total_active_requests
-            .map(|v| v as f64);
-        let queued = activity
-            .active_models
-            .total_waiting_requests
-            .map(|v| v as f64);
-        let kv_fraction = match (
-            activity.active_models.model_memory_used,
-            activity.active_models.model_memory_max,
-        ) {
-            (Some(used), Some(max)) if max > 0 => Some(used as f64 / max as f64),
-            _ => None,
-        };
-        let (input_tps, output_tps, completions) = match self.omlx_prev.take() {
-            Some((prev_prompt, prev_completion, prev_requests, prev_at)) => {
-                let secs = at.duration_since(prev_at).as_secs_f64().max(0.001);
-                (
-                    Some(stats.total_prompt_tokens.saturating_sub(prev_prompt) as f64 / secs),
-                    Some(
-                        stats
-                            .total_completion_tokens
-                            .saturating_sub(prev_completion) as f64
-                            / secs,
-                    ),
-                    Some(stats.total_requests.saturating_sub(prev_requests) as f64 / secs),
-                )
+        let status = (!self.omlx_admin_fallback)
+            .then(|| self.fetch("api/status"))
+            .transpose()?;
+        let stats: OmlxStats = match status {
+            Some(response) if response.status() != StatusCode::NOT_FOUND => {
+                Self::decode(Self::check_status(response, "api/status")?)?
             }
-            None => (None, None, None),
+            _ => {
+                let stats = self.json("admin/api/stats?scope=session")?;
+                self.omlx_admin_fallback = true;
+                stats
+            }
         };
-        self.omlx_prev = Some((
-            stats.total_prompt_tokens,
-            stats.total_completion_tokens,
-            stats.total_requests,
-            at,
-        ));
-        let requests = stats.total_requests as f64;
-        Ok(Sample {
+        anyhow::ensure!(
+            stats.total_requests.is_some()
+                || stats.total_prompt_tokens.is_some()
+                || stats.active_requests.is_some()
+                || stats.active_models.total_active_requests.is_some(),
+            "oMLX status did not include any recognized counters or activity"
+        );
+        self.refresh_models(at);
+        let previous = self.omlx_prev.as_ref().filter(|(p, _)| {
+            stats
+                .uptime_seconds
+                .zip(p.uptime_seconds)
+                .is_none_or(|(a, b)| a >= b)
+                && stats
+                    .total_requests
+                    .zip(p.total_requests)
+                    .is_none_or(|(a, b)| a >= b)
+        });
+        let rate = |field: fn(&OmlxStats) -> Option<u64>| {
+            let (prev, prev_at) = previous?;
+            Counter {
+                value: field(&stats),
+            }
+            .delta(&Counter { value: field(prev) }, at, *prev_at)
+        };
+        let mean = |tokens: Option<u64>| {
+            let count = stats.total_requests.filter(|&n| n > 0)?;
+            Some(tokens? as f64 / count as f64)
+        };
+        let activity = &stats.active_models;
+        let sample = Sample {
             models: self.models.clone(),
-            running,
-            queued,
-            kv_fraction,
-            used_tokens: None,
-            pool_tokens: None,
-            input_tps,
-            output_tps,
-            mean_input: (requests > 0.0).then(|| stats.total_prompt_tokens as f64 / requests),
-            mean_output: (requests > 0.0).then(|| stats.total_completion_tokens as f64 / requests),
-            mean_ttft: None,
-            mean_e2e: None,
-            completions,
-            token_source: "oMLX admin stats",
-        })
+            running: stats
+                .active_requests
+                .or(activity.total_active_requests)
+                .map(|v| v as f64),
+            queued: stats
+                .waiting_requests
+                .or(activity.total_waiting_requests)
+                .map(|v| v as f64),
+            model_memory: stats
+                .model_memory_used
+                .or(activity.model_memory_used)
+                .map(|used| {
+                    (
+                        used,
+                        stats
+                            .model_memory_max
+                            .or(activity.model_memory_max)
+                            .filter(|&n| n > 0),
+                    )
+                }),
+            input_tps: rate(|s| s.total_prompt_tokens),
+            output_tps: rate(|s| s.total_completion_tokens),
+            mean_input: mean(stats.total_prompt_tokens),
+            mean_output: mean(stats.total_completion_tokens),
+            completions: stats.total_requests.map(|n| n as f64),
+            token_source: "oMLX completed-request counters",
+            ..Default::default()
+        };
+        self.omlx_prev = Some((stats, at));
+        Ok(sample)
     }
 }
 #[cfg(test)]
@@ -641,18 +667,20 @@ mod tests {
 
     #[test]
     fn omlx_admin_payloads_parse() {
-        let activity: Activity = serde_json::from_str(
+        let activity: OmlxStats = serde_json::from_str(
             r#"{"active_models": {"total_active_requests": 3, "total_waiting_requests": 1, "model_memory_used": 40, "model_memory_max": 64}}"#,
         )
         .unwrap();
         assert_eq!(activity.active_models.total_active_requests, Some(3));
         assert_eq!(activity.active_models.total_waiting_requests, Some(1));
-        let stats: Stats = serde_json::from_str(
+        let stats: OmlxStats = serde_json::from_str(
             r#"{"total_prompt_tokens": 100, "total_completion_tokens": 50, "total_requests": 4, "avg_prefill_tps": 12.0}"#,
         )
         .unwrap();
-        assert_eq!(stats.total_prompt_tokens, 100);
-        assert_eq!(stats.total_requests, 4);
+        assert_eq!(stats.total_prompt_tokens, Some(100));
+        assert_eq!(stats.total_completion_tokens, Some(50));
+        assert_eq!(stats.uptime_seconds, None);
+        assert_eq!(stats.total_requests, Some(4));
         assert_eq!(Engine::from_str("omlx").unwrap(), Engine::Omlx);
     }
     #[test]
@@ -693,8 +721,8 @@ mod tests {
         let a = metrics("vllm:prompt_tokens_total 100\nvllm:generation_tokens_total 20\n");
         let b = metrics("vllm:prompt_tokens_total 10\nvllm:generation_tokens_total 5\n");
         let s = b.sample(&[], Some(&a), Instant::now());
-        assert_eq!(s.input_tps, Some(0.0));
-        assert_eq!(s.output_tps, Some(0.0));
+        assert_eq!(s.input_tps, None);
+        assert_eq!(s.output_tps, None);
         let missing = metrics("vllm:num_requests_running 1\n").sample(&[], None, Instant::now());
         assert_eq!(missing.queued, None);
         assert_eq!(missing.mean_ttft, None);

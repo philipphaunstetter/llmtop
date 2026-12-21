@@ -2,56 +2,112 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  check:
+    uses: ./.github/workflows/test.yml
+
   build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          targets: ${{ matrix.target }}
-      - name: Install aarch64 cross linker
+          persist-credentials: false
+      - run: rustup target add "$TARGET"
+      - name: Install Linux arm64 cross linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      - run: |
-          strip target/${{ matrix.target }}/release/llmtop || true
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      - name: Stage binary
+        run: |
           mkdir dist
-          cp target/${{ matrix.target }}/release/llmtop dist/llmtop-${{ matrix.target }}
-      - uses: softprops/action-gh-release@v2
+          cp "target/$TARGET/release/llmtop" "dist/llmtop-$TARGET"
+          case "$TARGET" in
+            aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "dist/llmtop-$TARGET" ;;
+            *) strip "dist/llmtop-$TARGET" ;;
+          esac
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          files: dist/llmtop-*
+          name: llmtop-${{ matrix.target }}
+          path: dist/llmtop-*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: llmtop-*
+          path: assets
+          merge-multiple: true
+      - name: Verify tagged version, assemble package and test it offline
+        run: |
+          version=$(node -p 'require("./npm/package.json").version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          sh npm/pack.sh assets assets
+          prefix=$(mktemp -d)
+          trap 'rm -rf -- "$prefix"' EXIT
+          export XDG_CONFIG_HOME="$prefix/config" XDG_STATE_HOME="$prefix/state" LLMTOP_SKIP_SCAN=1
+          npm install --offline --no-audit --no-fund --prefix "$prefix" assets/newflow-llmtop-*.tgz
+          test "$("$prefix/node_modules/.bin/llmtop" --version)" = "llmtop $version"
+          (cd assets && sha256sum llmtop-* newflow-llmtop-*.tgz > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: npm-tarball
+          path: assets/newflow-llmtop-*.tgz
+          if-no-files-found: error
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes assets/*
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   npm:
-    needs: build
-    runs-on: ubuntu-latest
+    if: vars.NPM_TRUSTED_PUBLISHING == 'true'
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org
-      - run: npm publish --access public
-        working-directory: npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          node-version: '24'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: npm-tarball
+          path: npm-release
+      - run: npm publish npm-release/newflow-llmtop-*.tgz --access public

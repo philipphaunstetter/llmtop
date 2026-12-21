@@ -2,4 +2,8 @@
 /dist/
 npm/node_modules/
 npm/bin/llmtop
+npm/native/
 npm/*.tgz
+/.npmrc
+/npm/.npmrc
+__pycache__/

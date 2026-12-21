@@ -1,44 +1,45 @@
 #!/bin/sh
-# Example read-only collector: LiteLLM spend logs in Postgres -> NDJSON.
-#
-# Emits one NDJSON line per completed request on stdout; llmtop consumes the
-# portable record contract (time, model, input, output, duration_ms, status,
-# app, caller). Only metadata is read: this query never selects api_key,
-# messages or response bodies.
-#
-# Point a [[gateways]] section at this script, e.g.:
-#   [[gateways]]
-#   name = "litellm"
-#   engine = "other"
-#   command = "examples/collectors/litellm-spend-logs.sh"
-#
-# Adjust the container/user/database below or via the environment.
+# Optional read-only LiteLLM/Postgres 16+ adapter. Prefer a database role
+# restricted to the listed metadata columns. The container is supplied by the user.
 set -eu
 CONTAINER=${LITELLM_DB_CONTAINER:?set LITELLM_DB_CONTAINER to the Postgres container name}
 DB_USER=${LITELLM_DB_USER:-litellm}
 DB_NAME=${LITELLM_DB_NAME:-litellm}
 LIMIT=${LLMTOP_COLLECT_LIMIT:-100}
 
-docker exec -i "$CONTAINER" psql -U "$DB_USER" -d "$DB_NAME" -tA -F "$(printf '\t')" -c "
-SELECT to_char(\"startTime\" AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-       COALESCE(\"model\", ''),
-       COALESCE(\"prompt_tokens\", 0),
-       COALESCE(\"completion_tokens\", 0),
-       COALESCE(\"request_duration_ms\", 0),
-       COALESCE(\"status\", ''),
-       COALESCE(\"requester_ip_address\", ''),
-       COALESCE(\"request_tags\"::text, '')
-FROM \"LiteLLM_SpendLogs\"
-WHERE \"startTime\" > NOW() - INTERVAL '24 hours'
-ORDER BY \"startTime\" DESC
-LIMIT $LIMIT
-" | awk -F '\t' '
-function esc(s) { gsub(/["\\]/, "\\\\&", s); return s }
-{
-  app = ""
-  if (match($8, /"app:[^"]*"/)) app = substr($8, RSTART + 6, RLENGTH - 7)
-  printf "{\"time\":\"%s\",\"model\":\"%s\",\"input\":%d,\"output\":%d,\"duration_ms\":%d,\"status\":\"%s\",\"app\":\"%s\"",
-    esc($1), esc($2), $3, $4, $5, esc($6), esc(app)
-  if ($7 ~ /^[0-9a-fA-F.:]+$/ && ($7 ~ /\./ || $7 ~ /:/)) printf ",\"caller\":\"%s\"", esc($7)
-  print "}"
-}'
+case $LIMIT in
+    ''|*[!0-9]*) echo 'LLMTOP_COLLECT_LIMIT must be 1–1000' >&2; exit 2 ;;
+esac
+if [ "${#LIMIT}" -gt 4 ] || [ "$LIMIT" -lt 1 ] || [ "$LIMIT" -gt 1000 ]; then
+    echo 'LLMTOP_COLLECT_LIMIT must be 1–1000' >&2
+    exit 2
+fi
+
+# LiteLLM stores these timestamps without time-zone information; use this example
+# only for deployments that store them in UTC. Never select keys or body fields.
+exec docker exec -i "$CONTAINER" psql -X -w -qAt -U "$DB_USER" -d "$DB_NAME" \
+    --set=ON_ERROR_STOP=1 --set="row_limit=$LIMIT" <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '4s';
+SELECT json_strip_nulls(json_build_object(
+    'time', to_char("endTime", 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+    'model', model,
+    'input', CASE WHEN prompt_tokens >= 0 THEN prompt_tokens END,
+    'output', CASE WHEN completion_tokens >= 0 THEN completion_tokens END,
+    'duration_ms', CASE WHEN request_duration_ms >= 0 THEN request_duration_ms END,
+    'status', NULLIF(status, ''),
+    'caller', CASE WHEN pg_input_is_valid(requester_ip_address, 'inet')
+                   THEN host(requester_ip_address::inet) END,
+    'app', (SELECT NULLIF(btrim(substr(tag #>> '{}', 5)), '')
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(request_tags) = 'array'
+                                      THEN request_tags ELSE '[]'::jsonb END) AS tags(tag)
+            WHERE jsonb_typeof(tag) = 'string' AND tag #>> '{}' LIKE 'app:%'
+            LIMIT 1)
+))
+FROM "LiteLLM_SpendLogs"
+WHERE "endTime" >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '24 hours'
+  AND NULLIF(model, '') IS NOT NULL
+ORDER BY "endTime" DESC
+LIMIT :'row_limit'::integer;
+COMMIT;
+SQL

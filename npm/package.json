@@ -1,11 +1,11 @@
 {
   "name": "@newflow/llmtop",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "btop-style terminal dashboard for local Ollama, vLLM, SGLang and oMLX inference",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/philipphaunstetter/llmtop.git"
+    "url": "git+https://github.com/philipphaunstetter/llmtop.git"
   },
   "os": ["linux", "darwin"],
   "cpu": ["x64", "arm64"],
@@ -15,7 +15,11 @@
   "scripts": {
     "postinstall": "node install.js"
   },
-  "files": ["bin", "install.js"],
+  "files": ["bin/llmtop.js", "platform.js", "install.js", "native"],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "engines": {
     "node": ">=16"
   }

@@ -2,23 +2,24 @@
 //! Contains no host-specific paths; only cosmetic/behavioural preferences.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+};
+
+pub fn xdg_base(variable: &str, fallback: &str) -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    absolute(variable).or_else(|| absolute("HOME").map(|home| home.join(fallback)))
+}
 
 /// $XDG_CONFIG_HOME/llmtop/<file>, falling back to ~/.config/llmtop/<file>.
 pub fn xdg_path(file: &str) -> Option<PathBuf> {
-    let dir = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        PathBuf::from(xdg)
-    } else {
-        PathBuf::from(
-            std::env::var("HOME")
-                .ok()
-                .filter(|h| !h.trim().is_empty())?,
-        )
-        .join(".config")
-    };
-    Some(dir.join("llmtop").join(file))
+    xdg_base("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("llmtop").join(file))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -43,6 +44,7 @@ impl std::fmt::Display for Theme {
 #[serde(rename_all = "lowercase")]
 pub enum GraphSymbol {
     #[default]
+    #[serde(alias = "braille", alias = "block")]
     Bar,
     Line,
     Dot,
@@ -136,21 +138,30 @@ impl Settings {
         xdg_path("settings.toml")
     }
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| fs::read_to_string(p).ok())
+        let mut settings: Self = Self::path()
+            .and_then(|p| fs::File::open(p).ok())
+            .and_then(|f| {
+                let mut text = String::new();
+                let n = f.take(4097).read_to_string(&mut text).ok()?;
+                (n <= 4096).then_some(text)
+            })
             .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !Self::UPDATES.contains(&settings.update_ms) {
+            settings.update_ms = Self::default().update_ms;
+        }
+        settings
     }
     pub fn save(&self) -> Result<()> {
         let path = Self::path().context("cannot determine config directory (set HOME)")?;
         self.save_to(&path)
     }
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
-        }
-        fs::write(path, toml::to_string_pretty(self)?)
+        let parent = path.parent().context("missing settings directory")?;
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        temp.persist(path)
             .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
     }
@@ -185,8 +196,8 @@ mod tests {
 
     #[test]
     fn save_and_load_via_explicit_path() {
-        let dir = std::env::temp_dir().join(format!("llmtop-settings-{}", std::process::id()));
-        let path = dir.join("settings.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
         let s = Settings {
             theme: Theme::Amber,
             update_ms: 2000,
@@ -198,6 +209,5 @@ mod tests {
         assert_eq!(loaded.theme, Theme::Amber);
         assert_eq!(loaded.update_ms, 2000);
         assert!(!loaded.rounded);
-        let _ = fs::remove_dir_all(dir);
     }
 }
