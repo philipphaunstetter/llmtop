@@ -1,10 +1,11 @@
 # llmtop
 
-A btop-style terminal dashboard for local inference engines: **Ollama, vLLM and
-SGLang**, with or without a gateway. Rust, Ratatui and Crossterm. It reads only
-metrics and optional request metadata; it never sends prompts or restarts
-services. Request data is never persisted; only cosmetic UI settings are saved
-(see Options).
+A btop-style terminal dashboard for local inference engines: **Ollama, vLLM,
+SGLang and oMLX**, with or without a gateway. Rust, Ratatui and Crossterm. It
+reads only metrics and optional request metadata; it never sends prompts or
+restarts services. The dashboard itself persists nothing but cosmetic UI
+settings; request metadata is only stored locally when you explicitly run the
+`llmtop collect` daemon (see Optional request history).
 
 ## Install
 
@@ -19,12 +20,18 @@ llmtop scan --write   # one-time device scan; writes the default config
 
 ## Auto-discovery
 
-`llmtop scan` probes this device (loopback by default) for Ollama, vLLM and
-SGLang. On Linux it reads the kernel's listening-socket table
+`llmtop scan` probes this device (loopback by default) for Ollama, vLLM,
+SGLang and oMLX. On Linux it reads the kernel's listening-socket table
 (`/proc/net/tcp{,6}`) and probes every port the device actually listens on,
-plus the common defaults 11434, 8000, 8001, 8080 and 30000. Engine identity comes from the metrics
-themselves (`/metrics` prefixes), never from a guess — engines on custom ports
+plus the common defaults 11434, 8000, 8001, 8080 and 30000. Engine identity
+comes from the response itself — Prometheus metric prefixes for Ollama/vLLM/
+SGLang, the admin page for oMLX — never from a guess; engines on custom ports
 are found too.
+
+oMLX has no Prometheus endpoint, so its live values (running/queued, memory
+occupancy, token rates, means) are polled from the admin API
+(`admin/api/activity` and `admin/api/stats`). If your oMLX server enforces
+admin auth, supply its API key the usual way: `--api-key-file` (never argv).
 
 ```sh
 llmtop scan                 # list what is running

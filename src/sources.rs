@@ -78,11 +78,18 @@ impl Source {
             crate::engine::Engine::Vllm => GatewayEngine::Vllm,
             crate::engine::Engine::Sglang => GatewayEngine::Sglang,
             crate::engine::Engine::Ollama => GatewayEngine::Ollama,
+            crate::engine::Engine::Omlx => GatewayEngine::Omlx,
         }
     }
-    pub fn worker(&self, tx: &Sender<crate::Update>, update: &Arc<AtomicU64>) {
+    pub fn worker(
+        &self,
+        tx: &Sender<crate::Update>,
+        update: &Arc<AtomicU64>,
+        api_key: Option<&str>,
+    ) {
         let mut collector = Collector::new(self.collector.endpoint().clone())
-            .expect("endpoint validated at construction");
+            .expect("endpoint validated at construction")
+            .with_api_key(api_key);
         let id = self.id;
         crate::worker(tx.clone(), update.clone(), move || {
             crate::Update::Engine(id, Box::new(collector.poll().map_err(|e| format!("{e:#}"))))
@@ -103,8 +110,8 @@ mod tests {
     use super::*;
     #[test]
     fn config_allows_each_engine_without_private_defaults() {
-        let c: Config = toml::from_str("endpoints = [{ name=\"a\", engine=\"ollama\", url=\"http://localhost:11434\" }, { name=\"b\", engine=\"sglang\", url=\"http://localhost:8000\" }, { name=\"c\", engine=\"vllm\", url=\"http://localhost:8001\" }]").unwrap();
-        assert_eq!(c.endpoints.len(), 3);
+        let c: Config = toml::from_str("endpoints = [{ name=\"a\", engine=\"ollama\", url=\"http://localhost:11434\" }, { name=\"b\", engine=\"sglang\", url=\"http://localhost:8000\" }, { name=\"c\", engine=\"vllm\", url=\"http://localhost:8001\" }, { name=\"d\", engine=\"omlx\", url=\"http://localhost:8000\" }, { name=\"e\", engine=\"omlx\", url=\"http://mac-mini:8000\" }]").unwrap();
+        assert_eq!(c.endpoints.len(), 5);
         assert!(c.gateways.is_empty());
         assert!(std::net::IpAddr::from([127, 0, 0, 1]).is_loopback());
     }

@@ -9,6 +9,7 @@ pub enum Engine {
     Ollama,
     Sglang,
     Vllm,
+    Omlx,
     Other,
 }
 impl std::fmt::Display for Engine {
@@ -17,6 +18,7 @@ impl std::fmt::Display for Engine {
             Self::Ollama => "Ollama",
             Self::Sglang => "SGLang",
             Self::Vllm => "vLLM",
+            Self::Omlx => "oMLX",
             Self::Other => "Other",
         })
     }
@@ -28,8 +30,9 @@ impl std::str::FromStr for Engine {
             "ollama" => Ok(Self::Ollama),
             "sglang" => Ok(Self::Sglang),
             "vllm" => Ok(Self::Vllm),
+            "omlx" => Ok(Self::Omlx),
             "other" => Ok(Self::Other),
-            _ => Err("expected ollama, sglang, vllm or other".into()),
+            _ => Err("expected ollama, sglang, vllm, omlx or other".into()),
         }
     }
 }

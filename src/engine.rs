@@ -18,6 +18,7 @@ pub enum Engine {
     Vllm,
     Sglang,
     Ollama,
+    Omlx,
 }
 impl std::fmt::Display for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,6 +26,7 @@ impl std::fmt::Display for Engine {
             Self::Vllm => "vLLM",
             Self::Sglang => "SGLang",
             Self::Ollama => "Ollama",
+            Self::Omlx => "oMLX",
         })
     }
 }
@@ -35,7 +37,8 @@ impl std::str::FromStr for Engine {
             "vllm" => Self::Vllm,
             "sglang" => Self::Sglang,
             "ollama" => Self::Ollama,
-            _ => bail!("expected vllm, sglang or ollama"),
+            "omlx" => Self::Omlx,
+            _ => bail!("expected vllm, sglang, ollama or omlx"),
         })
     }
 }
@@ -317,6 +320,8 @@ impl Metrics {
                 );
                 out.token_source = "Ollama token counters";
             }
+            // oMLX samples are built from the admin JSON API, not /metrics.
+            Engine::Omlx => {}
         }
         out
     }
@@ -370,7 +375,9 @@ fn hist_mean(value: (Option<u64>, Option<f64>)) -> Option<f64> {
 pub struct Collector {
     endpoint: Endpoint,
     client: Client,
+    api_key: Option<String>,
     previous: Option<Metrics>,
+    omlx_prev: Option<(u64, u64, u64, Instant)>,
     models_at: Option<Instant>,
     models: Vec<LoadedModel>,
 }
@@ -384,10 +391,16 @@ impl Collector {
         Ok(Self {
             endpoint,
             client,
+            api_key: None,
             previous: None,
+            omlx_prev: None,
             models_at: None,
             models: Vec::new(),
         })
+    }
+    pub fn with_api_key(mut self, api_key: Option<&str>) -> Self {
+        self.api_key = api_key.map(str::to_owned);
+        self
     }
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -399,6 +412,9 @@ impl Collector {
         self.endpoint.engine
     }
     pub fn poll(&mut self) -> Result<Sample> {
+        if self.endpoint.engine == Engine::Omlx {
+            return self.poll_omlx();
+        }
         let at = Instant::now();
         let reader = self.scrape()?;
         let mut metrics = Metrics::parse(reader, at)?;
@@ -472,7 +488,13 @@ impl Collector {
         Ok(BufReader::new(std::io::Cursor::new(bytes.to_vec())))
     }
     fn get(&self, url: &Url) -> Result<Response> {
-        let response = self.client.get(url.clone()).send()?;
+        let mut request = self.client.get(url.clone());
+        if let Some(key) = &self.api_key
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+        {
+            request = request.header(reqwest::header::AUTHORIZATION, value);
+        }
+        let response = request.send()?;
         anyhow::ensure!(
             response.status().is_success(),
             "{} returned HTTP {}",
@@ -503,6 +525,97 @@ struct OllamaLoadedModel {
     id: String,
     max_model_len: Option<u64>,
 }
+/// oMLX admin API payloads (metadata only; no prompts or responses).
+#[derive(Deserialize)]
+struct Activity {
+    #[serde(default)]
+    active_models: ActivityModels,
+}
+#[derive(Deserialize, Default)]
+struct ActivityModels {
+    #[serde(default)]
+    total_active_requests: Option<u64>,
+    #[serde(default)]
+    total_waiting_requests: Option<u64>,
+    #[serde(default)]
+    model_memory_used: Option<u64>,
+    #[serde(default)]
+    model_memory_max: Option<u64>,
+}
+#[derive(Deserialize, Default)]
+struct Stats {
+    #[serde(default)]
+    total_prompt_tokens: u64,
+    #[serde(default)]
+    total_completion_tokens: u64,
+    #[serde(default)]
+    total_requests: u64,
+}
+impl Collector {
+    /// oMLX has no Prometheus endpoint; poll its admin stats instead.
+    fn poll_omlx(&mut self) -> Result<Sample> {
+        let at = Instant::now();
+        let activity_url = self.endpoint.url.join("admin/api/activity")?;
+        let stats_url = self.endpoint.url.join("admin/api/stats")?;
+        let activity: Activity = self.json(&activity_url)?;
+        let stats: Stats = self.json(&stats_url)?;
+        self.refresh_models(at)?;
+        let running = activity
+            .active_models
+            .total_active_requests
+            .map(|v| v as f64);
+        let queued = activity
+            .active_models
+            .total_waiting_requests
+            .map(|v| v as f64);
+        let kv_fraction = match (
+            activity.active_models.model_memory_used,
+            activity.active_models.model_memory_max,
+        ) {
+            (Some(used), Some(max)) if max > 0 => Some(used as f64 / max as f64),
+            _ => None,
+        };
+        let (input_tps, output_tps, completions) = match self.omlx_prev.take() {
+            Some((prev_prompt, prev_completion, prev_requests, prev_at)) => {
+                let secs = at.duration_since(prev_at).as_secs_f64().max(0.001);
+                (
+                    Some(stats.total_prompt_tokens.saturating_sub(prev_prompt) as f64 / secs),
+                    Some(
+                        stats
+                            .total_completion_tokens
+                            .saturating_sub(prev_completion) as f64
+                            / secs,
+                    ),
+                    Some(stats.total_requests.saturating_sub(prev_requests) as f64 / secs),
+                )
+            }
+            None => (None, None, None),
+        };
+        self.omlx_prev = Some((
+            stats.total_prompt_tokens,
+            stats.total_completion_tokens,
+            stats.total_requests,
+            at,
+        ));
+        let requests = stats.total_requests as f64;
+        Ok(Sample {
+            models: self.models.clone(),
+            running,
+            queued,
+            kv_fraction,
+            used_tokens: None,
+            pool_tokens: None,
+            input_tps,
+            output_tps,
+            mean_input: (requests > 0.0).then(|| stats.total_prompt_tokens as f64 / requests),
+            mean_output: (requests > 0.0).then(|| stats.total_completion_tokens as f64 / requests),
+            mean_ttft: None,
+            mean_e2e: None,
+            completions,
+            token_source: "oMLX admin stats",
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +637,23 @@ mod tests {
         assert!(Endpoint::from_str("local=http://localhost:11434").is_err());
         assert!(Endpoint::from_str("local=other:http://localhost:11434").is_err());
         assert!(Endpoint::from_str("local=vllm:http://user:pass@localhost:8000").is_err());
+    }
+
+    #[test]
+    fn omlx_admin_payloads_parse() {
+        let activity: Activity = serde_json::from_str(
+            r#"{"active_models": {"total_active_requests": 3, "total_waiting_requests": 1, "model_memory_used": 40, "model_memory_max": 64}}"#,
+        )
+        .unwrap();
+        assert_eq!(activity.active_models.total_active_requests, Some(3));
+        assert_eq!(activity.active_models.total_waiting_requests, Some(1));
+        let stats: Stats = serde_json::from_str(
+            r#"{"total_prompt_tokens": 100, "total_completion_tokens": 50, "total_requests": 4, "avg_prefill_tps": 12.0}"#,
+        )
+        .unwrap();
+        assert_eq!(stats.total_prompt_tokens, 100);
+        assert_eq!(stats.total_requests, 4);
+        assert_eq!(Engine::from_str("omlx").unwrap(), Engine::Omlx);
     }
     #[test]
     fn vllm_rates_and_hist_means() {

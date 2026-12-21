@@ -16,6 +16,12 @@ name = "local-sglang"
 engine = "sglang"
 url = "http://127.0.0.1:8000"
 
+# oMLX has no /metrics; llmtop polls its admin API instead.
+# [[endpoints]]
+# name = "local-omlx"
+# engine = "omlx"
+# url = "http://127.0.0.1:8000"
+
 # Optional: a request-history collector for an ALREADY RUNNING gateway.
 # It must emit NDJSON records: {"time":"2026-01-01T00:00:00Z", "model":"...",
 # "input":100, "output":20, "app":"desktop", "caller":"127.0.0.1"}.

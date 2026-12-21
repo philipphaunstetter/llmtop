@@ -70,6 +70,7 @@ impl Engine {
             Engine::Vllm => "vllm",
             Engine::Sglang => "sglang",
             Engine::Ollama => "ollama",
+            Engine::Omlx => "omlx",
         }
     }
 }
@@ -96,6 +97,11 @@ pub fn detect_engine(body: &str) -> Option<Engine> {
         }
     }
     found
+}
+
+/// oMLX has no Prometheus endpoint; its admin UI identifies itself.
+pub fn detect_omlx(body: &str) -> Option<Engine> {
+    body.to_lowercase().contains("omlx").then_some(Engine::Omlx)
 }
 
 #[derive(Deserialize)]
@@ -127,7 +133,7 @@ fn first_model(client: &Client, url: &str, engine: Engine) -> Option<String> {
                 .ok()?;
             v.models.into_iter().next().map(|m| m.id)
         }
-        Engine::Vllm | Engine::Sglang => {
+        Engine::Vllm | Engine::Sglang | Engine::Omlx => {
             let v: Models = client
                 .get(format!("{url}/v1/models"))
                 .send()
@@ -141,8 +147,20 @@ fn first_model(client: &Client, url: &str, engine: Engine) -> Option<String> {
 
 fn probe(client: &Client, host: &str, port: u16, timeout: Duration) -> Option<Found> {
     let url = format!("http://{host}:{port}");
+    if let Ok(resp) = client.get(format!("{url}/metrics")).timeout(timeout).send()
+        && resp.status().is_success()
+        && let Ok(body) = resp.text()
+        && let Some(engine) = detect_engine(&body)
+    {
+        return Some(Found {
+            name: format!("{}-{}", engine.slug(), port),
+            engine,
+            url: url.clone(),
+            model: first_model(client, &url, engine),
+        });
+    }
     let resp = client
-        .get(format!("{url}/metrics"))
+        .get(format!("{url}/admin/"))
         .timeout(timeout)
         .send()
         .ok()?;
@@ -150,13 +168,12 @@ fn probe(client: &Client, host: &str, port: u16, timeout: Duration) -> Option<Fo
         return None;
     }
     let body = resp.text().ok()?;
-    let engine = detect_engine(&body)?;
-    let model = first_model(client, &url, engine);
+    let engine = detect_omlx(&body)?;
     Some(Found {
         name: format!("{}-{}", engine.slug(), port),
         engine,
+        model: first_model(client, &url, engine),
         url,
-        model,
     })
 }
 
@@ -286,6 +303,15 @@ mod tests {
         );
         assert_eq!(detect_engine("# HELP foo\nfoo_requests_total 2\n"), None);
         assert_eq!(detect_engine("vllm:a 1\nsglang:b 2\n"), None); // ambiguous
+    }
+
+    #[test]
+    fn detects_omlx_from_admin_page() {
+        assert_eq!(
+            detect_omlx("<html><title>oMLX</title> admin</html>"),
+            Some(Engine::Omlx)
+        );
+        assert_eq!(detect_omlx("<html>some other server</html>"), None);
     }
 
     #[test]

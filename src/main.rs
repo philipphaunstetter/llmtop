@@ -251,7 +251,7 @@ fn main() -> Result<()> {
             let source = Source::from_endpoint(endpoint, i)?;
             let name = source.name().to_owned();
             let engine = source.engine();
-            source.worker(&tx, &update_ms);
+            source.worker(&tx, &update_ms, api_key.as_deref());
             Ok(Backend::new(name, engine))
         })
         .collect::<Result<Vec<_>>>()?;
