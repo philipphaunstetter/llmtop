@@ -11,7 +11,7 @@ settings; request metadata is only stored locally when you explicitly run the
 
 ```sh
 # npm (downloads a prebuilt binary, then scans this device and writes a config)
-npm install -g @philipphaunstetter/llmtop
+npm install -g @newflow/llmtop
 
 # or build from source (Rust 1.88+), then:
 cargo build --release --locked
