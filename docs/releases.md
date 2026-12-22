@@ -84,13 +84,13 @@ Download the completed GitHub release tarball, verify its checksum, then:
 
 ```sh
 npm login --registry=https://registry.npmjs.org
-npm publish ./newflow-llmtop-0.1.9.tgz --access public
+npm publish ./newflow-llmtop-0.1.10.tgz --access public
 npm view @newflow/llmtop version
 ```
 
 Complete npm's interactive 2FA prompt yourself if prompted. Do not put an npm
 token or OTP in chat, git, or release commands. If npm policy requires staged
-publishing, use `npm stage publish ./newflow-llmtop-0.1.9.tgz --access public`
+publishing, use `npm stage publish ./newflow-llmtop-0.1.10.tgz --access public`
 with npm 11.15+ and approve that version in the registry UI with 2FA. An expired
 or exposed token should be revoked at npm even if its GitHub secret was deleted.
 
