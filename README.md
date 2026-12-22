@@ -48,7 +48,7 @@ approval), download `newflow-llmtop-<version>.tgz` from the GitHub release
 instead, verify it against `SHA256SUMS`, and install the local file:
 
 ```sh
-npm install -g ./newflow-llmtop-0.1.8.tgz
+npm install -g ./newflow-llmtop-0.1.9.tgz
 ```
 
 The npm postinstall runs a best-effort local `scan --write`; it never replaces
@@ -357,7 +357,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 python3 tests/smoke.py target/debug/llmtop
-node --test npm/platform.test.js
+node --test npm/platform.test.js npm/release.test.js
 ```
 
 CI checks Linux and macOS, including the minimum Rust version on Linux. See

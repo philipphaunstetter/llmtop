@@ -28,7 +28,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked
       - run: python3 tests/smoke.py target/debug/llmtop
-      - run: node --test npm/platform.test.js
+      - run: node --test npm/platform.test.js npm/release.test.js
   msrv:
     runs-on: ubuntu-24.04
     steps:

@@ -83,7 +83,7 @@ jobs:
           prefix=$(mktemp -d)
           trap 'rm -rf -- "$prefix"' EXIT
           export XDG_CONFIG_HOME="$prefix/config" XDG_STATE_HOME="$prefix/state" LLMTOP_SKIP_SCAN=1
-          npm install --offline --no-audit --no-fund --prefix "$prefix" assets/newflow-llmtop-*.tgz
+          npm install --offline --no-audit --no-fund --prefix "$prefix" ./assets/newflow-llmtop-*.tgz
           test "$("$prefix/node_modules/.bin/llmtop" --version)" = "llmtop $version"
           (cd assets && sha256sum llmtop-* newflow-llmtop-*.tgz > SHA256SUMS)
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -110,4 +110,4 @@ jobs:
         with:
           name: npm-tarball
           path: npm-release
-      - run: npm publish npm-release/newflow-llmtop-*.tgz --access public
+      - run: npm publish ./npm-release/newflow-llmtop-*.tgz --access public

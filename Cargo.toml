@@ -1,6 +1,6 @@
 [package]
 name = "llmtop"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.89"
 description = "Live terminal dashboard for Ollama, vLLM, SGLang and oMLX"
