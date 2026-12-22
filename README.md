@@ -357,10 +357,11 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 python3 tests/smoke.py target/debug/llmtop
-node --test npm/platform.test.js npm/release.test.js
+node --test npm/platform.test.js npm/release.test.js npm/release-script.test.js
 ```
 
 CI checks Linux and macOS, including the minimum Rust version on Linux. See
 [the engineering review](docs/engineering-review.md) for what was checked and
-remaining limits, and [the release guide](docs/releases.md) for GitHub assets,
-first-time npm publication and token-free CI publishing. Licensed under [MIT](LICENSE).
+remaining limits, and [the release guide](docs/releases.md) for the one-command
+`scripts/release.sh` release flow, GitHub assets, first-time npm publication
+and token-free CI publishing. Licensed under [MIT](LICENSE).

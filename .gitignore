@@ -6,4 +6,8 @@ npm/native/
 npm/*.tgz
 /.npmrc
 /npm/.npmrc
+.env
+.env.*
+npm-debug.log*
+/SHA256SUMS
 __pycache__/

@@ -4,7 +4,63 @@ The GitHub repository is `philipphaunstetter/llmtop`. The npm package is
 `@newflow/llmtop`, with the command `llmtop`. The unrelated unscoped npm name is
 not a distribution channel for this project.
 
+## Quick release
+
+From a clean, up-to-date `master` checkout, one command cuts a release:
+
+```sh
+scripts/release.sh 0.1.10             # bump, preflight, check, commit, tag, push
+scripts/release.sh 0.1.10 --dry-run   # same validation and preflight, print the plan, change nothing
+scripts/release.sh --scan-only        # credential preflight only (secret scan + tarball allowlist)
+```
+
+The script validates that the version is new semver and strictly greater than
+the current one, refuses a dirty tree, a non-master or stale branch, an
+existing local or remote tag, or missing tools; bumps `Cargo.toml`,
+`Cargo.lock` and `npm/package.json` (plus the versioned tarball examples in
+`README.md` and `docs/releases.md`); runs the credential preflight (a
+tracked-file secret scan and an npm tarball allowlist rehearsal) and the full
+repository checks; and only then commits, creates the lightweight tag
+`v<version>` and pushes master plus the tag. It never runs `npm publish`,
+never changes repository variables, secrets or npm settings, never
+force-pushes and never moves or deletes tags. Use `--watch` to have the
+script wait for the workflow run and report its result (requires an
+authenticated `gh`; otherwise it prints the hints below).
+
+After the tag push, `.github/workflows/release.yml` runs the test suite, then
+builds the four native binaries (x86_64/aarch64 × linux-gnu/apple-darwin),
+verifies an offline install of the assembled tarball, and publishes a GitHub
+release containing the four binaries, `newflow-llmtop-<version>.tgz` and
+`SHA256SUMS`; the tarball is also kept as the `npm-tarball` workflow artifact.
+The npm job auto-publishes to the registry only when the repository variable
+`NPM_TRUSTED_PUBLISHING` is `true`; while it is unset the npm job is skipped
+and publication stays manual (see the sections below). Watch progress with:
+
+```sh
+gh run watch --repo philipphaunstetter/llmtop --workflow release.yml
+# or: https://github.com/philipphaunstetter/llmtop/actions/workflows/release.yml
+```
+
+### One-time npm Trusted Publishing bootstrap
+
+To let CI publish without any token, do this once in the npm package settings
+on npmjs.com (**Settings → Trusted publishing**): GitHub user or organization
+`philipphaunstetter`, repository `llmtop`, workflow filename `release.yml`,
+environment blank, allowed action **Direct publishing** (`npm publish`). Then
+opt the repository in:
+
+```sh
+gh variable set NPM_TRUSTED_PUBLISHING --repo philipphaunstetter/llmtop --body 'true'
+```
+
+If npm requires staged approval instead of direct publishing, publish with
+`npm stage publish ./newflow-llmtop-<version>.tgz --access public` (npm 11.15+)
+and approve that version in the registry UI with 2FA.
+
 ## Build and validate a release
+
+Routine releases use the one-command flow above; the manual steps remain the
+reference for what the release does and for troubleshooting.
 
 1. Update `Cargo.toml` and `npm/package.json` to the same unused version, refresh
    `Cargo.lock`, and run the [development checks](../README.md#development-and-releases).
