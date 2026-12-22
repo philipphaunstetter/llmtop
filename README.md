@@ -9,10 +9,10 @@ while the dashboard is closed.
 
 ## Install
 
-Prebuilt binaries support **Linux (glibc 2.35+, not musl) and macOS**, both
-x86-64 and arm64. The native CLI does not need Node.js. Windows has no supported
-native build; on Windows, run the Linux build inside WSL. For macOS, use the
-binary matching the machine or use the matching Node architecture for npm.
+Prebuilt binaries support **Linux (glibc 2.35+, not musl)**, both x86-64 and
+arm64, and **macOS on Apple Silicon only** (arm64). The native CLI does not
+need Node.js. Windows has no supported native build; on Windows, run the Linux
+build inside WSL. For macOS, use the matching Node architecture for npm.
 
 ### GitHub Releases (no Node.js needed)
 
@@ -27,8 +27,8 @@ install -m 755 llmtop-x86_64-unknown-linux-gnu "$HOME/.local/bin/llmtop"
 ```
 
 On macOS, use `shasum -a 256 -c` instead of `sha256sum --check`. Release
-filenames use `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-`x86_64-apple-darwin` and `aarch64-apple-darwin`. Add `~/.local/bin` to your
+filenames use `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
+`aarch64-apple-darwin`. Add `~/.local/bin` to your
 `PATH` if needed. If a binary is incompatible with your OS or libc, build from
 source.
 
@@ -36,7 +36,7 @@ source.
 
 The npm package name is **`@newflow/llmtop`**; its installed command is `llmtop`.
 The unscoped `llmtop` package on npm is **not** this project. The tarball embeds
-all four native binaries and needs no secondary download. Use Node.js 16+ (a
+all three native binaries and needs no secondary download. Use Node.js 16+ (a
 currently supported Node LTS is recommended).
 
 ```sh

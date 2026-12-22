@@ -174,7 +174,6 @@ tarball_targets() {
     printf '%s\n' \
         x86_64-unknown-linux-gnu \
         aarch64-unknown-linux-gnu \
-        x86_64-apple-darwin \
         aarch64-apple-darwin
 }
 
@@ -407,7 +406,7 @@ main() {
     printf '  commit: %s\n' "$commit_msg"
     printf '  tag:    v%s (lightweight)\n' "$version_arg"
     printf '  push:   master (fast-forward), then refs/tags/v%s\n' "$version_arg"
-    printf '  CI:     the tag push triggers .github/workflows/release.yml: checks, four\n'
+    printf '  CI:     the tag push triggers .github/workflows/release.yml: checks, three\n'
     printf '          native builds, a GitHub release with the binaries, the npm tarball\n'
     printf '          and SHA256SUMS, plus the npm-tarball workflow artifact\n'
     printf '  npm:    auto-publishes only when the repository variable\n'

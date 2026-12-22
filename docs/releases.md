@@ -28,9 +28,10 @@ script wait for the workflow run and report its result (requires an
 authenticated `gh`; otherwise it prints the hints below).
 
 After the tag push, `.github/workflows/release.yml` runs the test suite, then
-builds the four native binaries (x86_64/aarch64 × linux-gnu/apple-darwin),
+builds the three native binaries (x86_64 and aarch64 linux-gnu,
+aarch64-apple-darwin),
 verifies an offline install of the assembled tarball, and publishes a GitHub
-release containing the four binaries, `newflow-llmtop-<version>.tgz` and
+release containing the three binaries, `newflow-llmtop-<version>.tgz` and
 `SHA256SUMS`; the tarball is also kept as the `npm-tarball` workflow artifact.
 The npm job auto-publishes to the registry only when the repository variable
 `NPM_TRUSTED_PUBLISHING` is `true`; while it is unset the npm job is skipped
@@ -65,14 +66,14 @@ reference for what the release does and for troubleshooting.
 1. Update `Cargo.toml` and `npm/package.json` to the same unused version, refresh
    `Cargo.lock`, and run the [development checks](../README.md#development-and-releases).
 2. Push a new `v<version>` tag. Do not move an existing release tag. The workflow
-   tests the code, builds the four native targets and assembles one npm tarball.
+   tests the code, builds the three native targets and assembles one npm tarball.
 3. The workflow tests an offline install of that tarball before publishing
-   GitHub assets: the four binaries, `newflow-llmtop-<version>.tgz` and
-   `SHA256SUMS`. The npm tarball contains exactly the same four binaries. It
+   GitHub assets: the three binaries, `newflow-llmtop-<version>.tgz` and
+   `SHA256SUMS`. The npm tarball contains exactly the same three binaries. It
    remains installable from GitHub without npm registry authorization.
 
 To prepare a tarball manually from a directory of final release binaries, run
-`sh npm/pack.sh ./assets ./dist`. It requires all four nonempty assets. Do not
+`sh npm/pack.sh ./assets ./dist`. It requires all three nonempty assets. Do not
 publish a dev folder lacking the bundled executables. Verify release checksums
 from the release page and test the exact tarball you intend to publish.
 
