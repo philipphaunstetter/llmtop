@@ -1,6 +1,6 @@
 {
   "name": "@newflow/llmtop",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "btop-style terminal dashboard for local Ollama, vLLM, SGLang and oMLX inference",
   "license": "MIT",
   "repository": {
