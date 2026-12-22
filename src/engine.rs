@@ -685,15 +685,20 @@ mod tests {
     }
     #[test]
     fn vllm_rates_and_hist_means() {
-        let a = metrics(
+        // One wall-clock anchor for every timestamp: the rate window is
+        // exactly 10s regardless of scheduling delays between evaluations.
+        let t0 = Instant::now();
+        let ten_secs_later = t0 + Duration::from_secs(10);
+        let a = at_metrics(
             "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=\"m\"} 1\nvllm:num_requests_waiting{model_name=\"m\"} 2\nvllm:prompt_tokens_total 100\nvllm:generation_tokens_total 20\n# TYPE vllm:request_prompt_tokens histogram\nvllm:request_prompt_tokens_count 2\nvllm:request_prompt_tokens_sum 200\nvllm:request_generation_tokens_count 2\nvllm:request_generation_tokens_sum 8\n# TYPE vllm:kv_cache_usage_perc gauge\nvllm:kv_cache_usage_perc .25\n",
+            t0,
         );
         let b = at_metrics(
             "vllm:num_requests_running 3\nvllm:num_requests_waiting 4\nvllm:prompt_tokens_total 160\nvllm:generation_tokens_total 50\nvllm:kv_cache_usage_perc .75\n",
-            Instant::now() + Duration::from_secs(10),
+            ten_secs_later,
         );
-        let before = a.sample(&[], None, Instant::now());
-        let after = b.sample(&[], Some(&a), Instant::now() + Duration::from_secs(10));
+        let before = a.sample(&[], None, t0);
+        let after = b.sample(&[], Some(&a), ten_secs_later);
         assert_eq!(after.running, Some(3.0));
         assert_eq!(after.queued, Some(4.0));
         assert_eq!(after.kv_fraction, Some(0.75));
@@ -704,14 +709,18 @@ mod tests {
     }
     #[test]
     fn sglang_scheduler_modes() {
-        let a = metrics(
+        // One wall-clock anchor; see vllm_rates_and_hist_means.
+        let t0 = Instant::now();
+        let five_secs_later = t0 + Duration::from_secs(5);
+        let a = at_metrics(
             "sglang:num_running_reqs 2\nsglang:num_queue_reqs 1\nsglang:realtime_tokens_total{mode=\"prefill_compute\"} 100\nsglang:realtime_tokens_total{mode=\"decode\"} 20\nsglang:token_usage 0.2\nsglang:max_total_num_tokens 1000\n",
+            t0,
         );
         let b = at_metrics(
             "sglang:num_running_reqs 3\nsglang:num_queue_reqs 0\nsglang:realtime_tokens_total{mode=\"prefill_compute\"} 150\nsglang:realtime_tokens_total{mode=\"decode\"} 40\nsglang:token_usage 0.4\nsglang:max_total_num_tokens 1000\n",
-            Instant::now() + Duration::from_secs(5),
+            five_secs_later,
         );
-        let s = b.sample(&[], Some(&a), Instant::now() + Duration::from_secs(5));
+        let s = b.sample(&[], Some(&a), five_secs_later);
         assert!((s.input_tps.unwrap() - 10.0).abs() < 0.05);
         assert!((s.output_tps.unwrap() - 4.0).abs() < 0.05);
         assert_eq!(s.pool_tokens, Some(1000));
@@ -729,14 +738,19 @@ mod tests {
     }
     #[test]
     fn ollama_uses_named_token_counters() {
-        let a = metrics(
+        // One wall-clock anchor; the rate window is exactly 1s regardless
+        // of scheduling delays between the evaluations below.
+        let t0 = Instant::now();
+        let one_sec_later = t0 + Duration::from_secs(1);
+        let a = at_metrics(
             "ollama_requests_running_total 1\nollama_requests_waiting_total 0\n# TYPE ollama_prompt_tokens_total counter\nollama_prompt_tokens_total 100\nollama_prediction_tokens_total 20\n",
+            t0,
         );
         let b = at_metrics(
             "ollama_requests_running_total 2\nollama_requests_waiting_total 1\nollama_prompt_tokens_total 130\nollama_prediction_tokens_total 30\n",
-            Instant::now() + Duration::from_secs(1),
+            one_sec_later,
         );
-        let s = b.sample(&[], Some(&a), Instant::now() + Duration::from_secs(1));
+        let s = b.sample(&[], Some(&a), one_sec_later);
         assert_eq!(s.running, Some(2.0));
         assert_eq!(s.queued, Some(1.0));
         assert!((s.input_tps.unwrap() - 30.0).abs() < 0.05);
