@@ -109,4 +109,8 @@ jobs:
         with:
           name: npm-tarball
           path: npm-release
-      - run: npm publish ./npm-release/newflow-llmtop-*.tgz --access public
+      - name: Print node and npm versions for OIDC diagnostics
+        run: |
+          node --version
+          npm --version
+      - run: npm publish ./npm-release/newflow-llmtop-*.tgz --access public --loglevel verbose
