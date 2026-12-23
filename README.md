@@ -48,7 +48,7 @@ approval), download `newflow-llmtop-<version>.tgz` from the GitHub release
 instead, verify it against `SHA256SUMS`, and install the local file:
 
 ```sh
-npm install -g ./newflow-llmtop-0.1.13.tgz
+npm install -g ./newflow-llmtop-0.1.14.tgz
 ```
 
 The npm postinstall runs a best-effort local `scan --write`; it never replaces
