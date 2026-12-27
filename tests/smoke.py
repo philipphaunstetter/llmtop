@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -19,7 +20,7 @@ KEY = 'local-test-credential'
 
 
 @contextlib.contextmanager
-def server(engine, *, old_omlx=False):
+def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False):
     seen = []
     counter = 0
 
@@ -32,14 +33,19 @@ def server(engine, *, old_omlx=False):
             auth = self.headers.get('Authorization')
             seen.append((self.path, auth))
             counter += 1
+            if locked:
+                self.send_response(401)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             prompt, completion = counter * 10, counter * 5
             path = self.path
             status = 200
             body = None
             text = 'application/json'
-            if engine == 'omlx' and path in ('/admin', '/admin/', '/admin/login'):
+            if engine == 'omlx' and not no_admin and path in ('/admin', '/admin/', '/admin/login'):
                 text, body = 'text/html', '<html><title>oMLX - Dashboard</title></html>'
-            elif engine == 'omlx' and auth != f'Bearer {KEY}':
+            elif engine == 'omlx' and not no_admin and auth != f'Bearer {KEY}':
                 status = 401
             elif path == '/v1/models':
                 body = {'data': [{'id': f'{engine}-model', 'max_model_len': 8192}]}
@@ -68,7 +74,7 @@ def server(engine, *, old_omlx=False):
             self.end_headers()
             self.wfile.write(payload)
 
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as httpd:
+    with http.server.ThreadingHTTPServer((bind, 0), Handler) as httpd:
         thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
         thread.start()
         try:
@@ -86,6 +92,7 @@ class CliTest(unittest.TestCase):
         self.env = dict(os.environ, HOME=tmp.name, XDG_CONFIG_HOME=f'{tmp.name}/config',
                         XDG_STATE_HOME=f'{tmp.name}/state')
         self.env.pop('LLMTOP_API_KEY', None)
+        self.env.pop('LLMTOP_SCAN_ENDPOINTS', None)
 
     def run_cli(self, *args, check=True):
         return subprocess.run([BINARY, *args], env=self.env, cwd=self.root, text=True,
@@ -140,6 +147,102 @@ class CliTest(unittest.TestCase):
             self.assertIn('ollama-stock-model', result.stdout)
             self.assertIn('models only', result.stdout)
             self.assertIn('output — tok/s', result.stdout)
+
+    def test_scan_omlx_without_admin_page_uses_status_api(self):
+        with server('omlx', no_admin=True) as (port, _):
+            result = self.run_cli('scan', '--port', str(port), '--json')
+            items = json.loads(result.stdout)
+            self.assertEqual([i['engine'] for i in items], ['omlx'])
+            self.assertEqual(items[0]['name'], f'omlx-{port}')
+            self.assertEqual(items[0]['url'], f'http://127.0.0.1:{port}')
+            self.assertEqual(items[0]['model'], 'omlx-model')
+
+    def test_scan_explicit_endpoints_write_given_names_and_urls(self):
+        with contextlib.ExitStack() as stack:
+            vllm = stack.enter_context(server('vllm'))
+            omlx = stack.enter_context(server('omlx', no_admin=True))
+            result = self.run_cli('scan', '--json', '--write',
+                                  '--endpoint', f'my-vllm=vllm:http://127.0.0.1:{vllm[0]}',
+                                  '--endpoint', f'mac=omlx:http://127.0.0.1:{omlx[0]}')
+            items = json.loads(result.stdout)
+            self.assertEqual([(i['name'], i['engine'], i['url'], i['model']) for i in items],
+                             [('my-vllm', 'vllm', f'http://127.0.0.1:{vllm[0]}', 'vllm-model'),
+                              ('mac', 'omlx', f'http://127.0.0.1:{omlx[0]}', 'omlx-model')])
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn('name = "my-vllm"', saved)
+            self.assertIn(f'url = "http://127.0.0.1:{omlx[0]}"', saved)
+            self.assertNotIn('api_key_file', saved)
+            self.assertTrue(all(auth is None for _, seen in (vllm, omlx) for _, auth in seen))
+
+    def test_scan_detects_engine_on_non_loopback_bind_address(self):
+        with server('ollama', bind='127.0.0.2') as (port, _):
+            result = self.run_cli('scan', '--host', '127.0.0.2', '--port', str(port), '--json')
+            items = json.loads(result.stdout)
+            self.assertEqual([i['engine'] for i in items], ['ollama'])
+            self.assertEqual(items[0]['url'], f'http://127.0.0.2:{port}')
+
+    def test_scan_diagnostics_when_nothing_responds(self):
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            dead = s.getsockname()[1]
+        result = self.run_cli('scan', '--endpoint', f'x=ollama:http://127.0.0.1:{dead}',
+                              '--json', check=False)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertIn('x (ollama)', result.stderr)
+        self.assertIn('connection failed', result.stderr)
+        self.assertIn('--endpoint', result.stderr)
+        self.assertIn('https', result.stderr)
+        result = self.run_cli('scan', '--endpoint', f'x=ollama:http://127.0.0.1:{dead}',
+                              '--write', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'config/llmtop/config.toml').exists())
+        result = self.run_cli('scan', '--host', '127.0.0.2', '--port', str(dead), '--json')
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertIn(f'Probed 127.0.0.2: {dead}', result.stderr)
+        self.assertIn('--endpoint', result.stderr)
+
+    def test_scan_endpoint_mismatch_names_both_engines(self):
+        with server('ollama') as (port, _):
+            result = self.run_cli('scan', '--endpoint', f'x=vllm:http://127.0.0.1:{port}',
+                                  '--json', '--write', check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), [])
+            self.assertIn('declared vllm but the endpoint identified as ollama', result.stderr)
+            self.assertFalse((self.root / 'config/llmtop/config.toml').exists())
+
+    def test_scan_endpoints_env_var_matches_flag(self):
+        with contextlib.ExitStack() as stack:
+            vllm = stack.enter_context(server('vllm'))
+            omlx = stack.enter_context(server('omlx', no_admin=True))
+            self.env['LLMTOP_SCAN_ENDPOINTS'] = f'env-mac=omlx:http://127.0.0.1:{omlx[0]}'
+            result = self.run_cli('scan', '--json', '--endpoint', f'cli=vllm:http://127.0.0.1:{vllm[0]}')
+            items = json.loads(result.stdout)
+            self.assertEqual([(i['name'], i['engine']) for i in items],
+                             [('cli', 'vllm'), ('env-mac', 'omlx')])
+            self.env['LLMTOP_SCAN_ENDPOINTS'] = f'cli=omlx:http://127.0.0.1:{omlx[0]}'
+            result = self.run_cli('scan', '--json', '--endpoint', f'cli=vllm:http://127.0.0.1:{vllm[0]}',
+                                  check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('duplicate endpoint name', result.stderr)
+            self.env['LLMTOP_SCAN_ENDPOINTS'] = f'env-mac=omlx:http://127.0.0.1:{omlx[0]}'
+            result = self.run_cli('scan', '--host', '127.0.0.1', check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('--host', result.stderr)
+            result = self.run_cli('scan', '--endpoint', 'x=ollama:http://127.0.0.1:11434',
+                                  '--host', '127.0.0.1', check=False)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_scan_locked_endpoint_reports_auth_without_writing(self):
+        with server('omlx', locked=True) as (port, seen):
+            result = self.run_cli('scan', '--endpoint', f'x=omlx:http://127.0.0.1:{port}',
+                                  '--json', '--write', check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), [])
+            self.assertIn('requires authentication', result.stderr)
+            self.assertIn('api_key_file', result.stderr)
+            self.assertFalse((self.root / 'config/llmtop/config.toml').exists())
+            self.assertTrue(all(auth is None for _, auth in seen))
 
     def test_collector_persistence_and_restart(self):
         rows = self.root / 'rows.ndjson'
