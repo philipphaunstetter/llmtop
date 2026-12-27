@@ -53,7 +53,9 @@ npm install -g ./newflow-llmtop-0.1.15.tgz
 
 The npm postinstall runs a best-effort local `scan --write`; it never replaces
 a saved config. Set `LLMTOP_SCAN_ENDPOINTS` to verify specific engines at
-install time (see [Discovery](#discovery)). Set `LLMTOP_SKIP_SCAN=1` or use
+install time (see [Discovery](#discovery)). Explicit-endpoint probes are
+sequential, so the install-time scan is capped at 30 s; if it is exceeded or
+fails, run `llmtop scan --write` manually. Set `LLMTOP_SKIP_SCAN=1` or use
 `npm install --ignore-scripts` to skip that scan. The bundled binary still works
 with scripts disabled. Avoid `sudo npm install` if you want configuration in
 your own home directory.
@@ -143,10 +145,13 @@ LLMTOP_SCAN_ENDPOINTS="mac=omlx:http://mac-mini.local:8000 office=vllm:https://g
 ```
 
 `--endpoint` and `LLMTOP_SCAN_ENDPOINTS` cannot combine with `--host`/`--port`.
-Explicit endpoints are verified per engine: oMLX via `/api/status`, then the
-admin stats API, then the admin page title; the others via `/metrics`
-fingerprints and their model list. A probe that fingerprints a different engine
-fails that endpoint.
+An explicit endpoint is verified when the engine's identifying paths return
+2xx — oMLX: `/api/status`, the admin stats API or the admin page title; the
+others: `/metrics` or the model list — unless a probe fingerprints a different
+engine (that endpoint fails, naming both) or every response requires
+authentication. Strict fingerprinting applies only to discovery, which claims
+an engine only from an unambiguous metric prefix, oMLX status JSON or the
+branded admin page.
 
 ## Configuration and CLI reference
 

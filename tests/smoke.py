@@ -20,7 +20,7 @@ KEY = 'local-test-credential'
 
 
 @contextlib.contextmanager
-def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False):
+def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False):
     seen = []
     counter = 0
 
@@ -43,7 +43,10 @@ def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=F
             status = 200
             body = None
             text = 'application/json'
-            if engine == 'omlx' and not no_admin and path in ('/admin', '/admin/', '/admin/login'):
+            if engine == 'omlx' and mixed_auth:
+                # Half the identifying paths demand auth, the rest 404: no success.
+                status = 401 if path in ('/api/status', '/admin/api/stats?scope=session') else 404
+            elif engine == 'omlx' and not no_admin and path in ('/admin', '/admin/', '/admin/login'):
                 text, body = 'text/html', '<html><title>oMLX - Dashboard</title></html>'
             elif engine == 'omlx' and not no_admin and auth != f'Bearer {KEY}':
                 status = 401
@@ -242,6 +245,16 @@ class CliTest(unittest.TestCase):
             self.assertIn('requires authentication', result.stderr)
             self.assertIn('api_key_file', result.stderr)
             self.assertFalse((self.root / 'config/llmtop/config.toml').exists())
+            self.assertTrue(all(auth is None for _, auth in seen))
+
+    def test_scan_mixed_auth_and_not_found_reports_both_signals(self):
+        with server('omlx', mixed_auth=True) as (port, seen):
+            result = self.run_cli('scan', '--endpoint', f'x=omlx:http://127.0.0.1:{port}',
+                                  '--json', check=False)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), [])
+            self.assertIn('HTTP 404', result.stderr)
+            self.assertIn('2 of 5 paths required authentication', result.stderr)
             self.assertTrue(all(auth is None for _, auth in seen))
 
     def test_collector_persistence_and_restart(self):

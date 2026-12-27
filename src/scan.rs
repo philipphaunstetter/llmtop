@@ -466,7 +466,14 @@ fn verify(client: &Client, endpoint: &Explicit) -> Outcome {
         Some(message) => format!("connection failed: {message}"),
         None if !codes.is_empty() => {
             let codes: Vec<_> = codes.into_iter().map(|code| code.to_string()).collect();
-            format!("no identifying probe succeeded (HTTP {})", codes.join(", "))
+            let mut reason = format!("no identifying probe succeeded (HTTP {})", codes.join(", "));
+            if auths > 0 {
+                reason.push_str(&format!(
+                    "; {auths} of {} paths required authentication",
+                    paths.len()
+                ));
+            }
+            reason
         }
         None => "no identifying probe succeeded".to_owned(),
     };
