@@ -178,11 +178,24 @@ class CliTest(unittest.TestCase):
             self.assertTrue(all(auth is None for _, seen in (vllm, omlx) for _, auth in seen))
 
     def test_scan_detects_engine_on_non_loopback_bind_address(self):
-        with server('ollama', bind='127.0.0.2') as (port, _):
-            result = self.run_cli('scan', '--host', '127.0.0.2', '--port', str(port), '--json')
-            items = json.loads(result.stdout)
-            self.assertEqual([i['engine'] for i in items], ['ollama'])
-            self.assertEqual(items[0]['url'], f'http://127.0.0.2:{port}')
+        # macOS refuses to bind any loopback address except 127.0.0.1 (Errno 49,
+        # EADDRNOTAVAIL), while Linux accepts the whole 127.0.0.0/8. Try the
+        # stronger 127.0.0.2 bind first, then fall back to 127.0.0.1 bound with a
+        # non-default host so the --host path stays covered on every platform.
+        for bind, host in (('127.0.0.2', '127.0.0.2'), ('127.0.0.1', 'localhost')):
+            stack = contextlib.ExitStack()
+            try:
+                port, _ = stack.enter_context(server('ollama', bind=bind))
+            except OSError:
+                stack.close()
+                continue
+            with stack:
+                result = self.run_cli('scan', '--host', host, '--port', str(port), '--json')
+                items = json.loads(result.stdout)
+                self.assertEqual([i['engine'] for i in items], ['ollama'])
+                self.assertEqual(items[0]['url'], f'http://{host}:{port}')
+                return
+        self.fail('no loopback bind candidate could be bound')
 
     def test_scan_diagnostics_when_nothing_responds(self):
         with socket.socket() as s:
