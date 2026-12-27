@@ -20,7 +20,7 @@ KEY = 'local-test-credential'
 
 
 @contextlib.contextmanager
-def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False):
+def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False, keyed=False):
     seen = []
     counter = 0
 
@@ -43,7 +43,16 @@ def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=F
             status = 200
             body = None
             text = 'application/json'
-            if engine == 'omlx' and mixed_auth:
+            if engine == 'omlx' and keyed:
+                # Keyed oMLX 0.8.5: status APIs demand auth, /metrics 404s, and
+                # the admin paths serve the branded login page.
+                if path in ('/admin', '/admin/', '/admin/login'):
+                    text, body = 'text/html', '<html><title>Login - oMLX Admin</title></html>'
+                elif path in ('/api/status', '/admin/api/stats?scope=session', '/v1/models'):
+                    status = 401
+                else:
+                    status = 404
+            elif engine == 'omlx' and mixed_auth:
                 # Half the identifying paths demand auth, the rest 404: no success.
                 status = 401 if path in ('/api/status', '/admin/api/stats?scope=session') else 404
             elif engine == 'omlx' and not no_admin and path in ('/admin', '/admin/', '/admin/login'):
@@ -159,6 +168,28 @@ class CliTest(unittest.TestCase):
             self.assertEqual(items[0]['name'], f'omlx-{port}')
             self.assertEqual(items[0]['url'], f'http://127.0.0.1:{port}')
             self.assertEqual(items[0]['model'], 'omlx-model')
+
+    def test_scan_detects_keyed_omlx_via_login_page_without_credentials(self):
+        # Keyed oMLX: every status path answers 401 and /metrics 404s, so the
+        # only identifying signal is the branded login-page title. Discovery
+        # must find it without sending credentials, and the written config must
+        # carry no api_key_file (monitoring a keyed engine needs one, added
+        # manually).
+        with server('omlx', keyed=True) as (port, seen):
+            result = self.run_cli('scan', '--port', str(port), '--json')
+            items = json.loads(result.stdout)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]['engine'], 'omlx')
+            self.assertEqual(items[0]['name'], f'omlx-{port}')
+            self.assertEqual(items[0]['url'], f'http://127.0.0.1:{port}')
+            self.assertIsNone(items[0]['model'])
+            self.assertTrue(all(auth is None for _, auth in seen))
+            result = self.run_cli('scan', '--port', str(port), '--write')
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn(f'name = "omlx-{port}"', saved)
+            self.assertIn(f'url = "http://127.0.0.1:{port}"', saved)
+            self.assertNotIn('api_key_file', saved)
+            self.assertTrue(all(auth is None for _, auth in seen))
 
     def test_scan_explicit_endpoints_write_given_names_and_urls(self):
         with contextlib.ExitStack() as stack:
