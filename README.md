@@ -52,9 +52,13 @@ npm install -g ./newflow-llmtop-0.1.15.tgz
 ```
 
 The npm postinstall runs a best-effort local `scan --write`; it never replaces
-a saved config. Set `LLMTOP_SKIP_SCAN=1` or use `npm install --ignore-scripts`
-to skip that scan. The bundled binary still works with scripts disabled.
-Avoid `sudo npm install` if you want configuration in your own home directory.
+a saved config. Set `LLMTOP_SCAN_ENDPOINTS` to verify specific engines at
+install time (see [Discovery](#discovery)). Explicit-endpoint probes are
+sequential, so the install-time scan is capped at 30 s; if it is exceeded or
+fails, run `llmtop scan --write` manually. Set `LLMTOP_SKIP_SCAN=1` or use
+`npm install --ignore-scripts` to skip that scan. The bundled binary still works
+with scripts disabled. Avoid `sudo npm install` if you want configuration in
+your own home directory.
 
 ### Build from source
 
@@ -107,6 +111,7 @@ llmtop scan                     # loopback over HTTP
 llmtop scan --json               # engine IDs, URLs, names, optional model
 llmtop scan --port 18000        # only this port; repeat --port as needed
 llmtop scan --host mac.local --port 8000
+llmtop scan --endpoint mac=omlx:http://192.168.1.50:8000  # verify exact URLs; repeatable
 llmtop scan --write             # write a new default config
 llmtop scan --write --force     # replace the whole config; back it up first
 ```
@@ -114,13 +119,39 @@ llmtop scan --write --force     # replace the whole config; back it up first
 Without `--port`, discovery tries common ports (11434, 8000, 8001, 8080,
 30000). On Linux loopback it also tries local TCP listening ports, up to 64
 ports in total. On macOS, or on another host, it does not enumerate listening
-sockets; specify `--port` for nonstandard ports. Probe only systems you own or
-administer. Discovery never sends credentials, follows redirects or discovers
-collector commands. It identifies engines from metric prefixes or a branded
-public oMLX admin page, not from the port number. Auth-only pages, HTTPS-only
-servers or responses over the 512 KiB discovery limit may require manual config. Empty detection never
+sockets; specify `--port` for nonstandard ports. Loopback targets are also
+probed on the other loopback stack (`::1` alongside `127.0.0.1`), and one
+engine instance found on both yields a single entry. Probe only systems you
+own or administer. Discovery never sends credentials, follows redirects or
+discovers collector commands. It identifies engines from metric prefixes, an
+oMLX `/api/status` payload or a branded public oMLX admin page, not from the
+port number. Auth-only pages, HTTPS-only servers or responses over the 512 KiB
+discovery limit may require manual config. When nothing responds, scan reports
+the hosts and ports it probed and how to proceed. Empty detection never
 writes a config. `--json --write` keeps JSON on stdout and write diagnostics on
 stderr. An unsuccessful write returns a nonzero status.
+
+`--endpoint NAME=ENGINE:URL` skips host/port discovery and verifies those
+exact URLs instead (http or https, optional reverse-proxy path, no credentials,
+query or fragment). An endpoint that answers but only with authentication is
+reported, not written: scan never sends credentials, so configure it manually
+with `api_key_file`. `LLMTOP_SCAN_ENDPOINTS` holds the same whitespace-separated
+entries for unattended runs — the npm postinstall `scan --write` picks them up,
+so an oMLX on a Mac at a custom host or port is found at install time:
+
+```sh
+LLMTOP_SCAN_ENDPOINTS="mac=omlx:http://mac-mini.local:8000 office=vllm:https://gpu.internal/v1" \
+  llmtop scan --write
+```
+
+`--endpoint` and `LLMTOP_SCAN_ENDPOINTS` cannot combine with `--host`/`--port`.
+An explicit endpoint is verified when the engine's identifying paths return
+2xx — oMLX: `/api/status`, the admin stats API or the admin page title; the
+others: `/metrics` or the model list — unless a probe fingerprints a different
+engine (that endpoint fails, naming both) or every response requires
+authentication. Strict fingerprinting applies only to discovery, which claims
+an engine only from an unambiguous metric prefix, oMLX status JSON or the
+branded admin page.
 
 ## Configuration and CLI reference
 
@@ -154,7 +185,7 @@ api_key_file = "./omlx.key"  # Optional standalone file; relative to this TOML.
 | `--api-key-file PATH` | Top-level key file for configured collectors, or for one explicit engine if no collectors are configured. For multiple engines or mixed setups, prefer endpoint-specific `api_key_file` paths. |
 | `--init` | Print [the example TOML](example.toml). |
 | `--help`, `--version` | Print command help or the installed version. `scan --help` and `collect --help` list subcommand options. |
-| `scan [--host HOST] [--port PORT] [--json] [--write [--force]]` | Detect engines and optionally write endpoint config. |
+| `scan [--host HOST] [--port PORT] [--endpoint NAME=ENGINE:URL] [--json] [--write [--force]]` | Detect engines and optionally write endpoint config. `--endpoint` verifies exact URLs instead of discovery; `LLMTOP_SCAN_ENDPOINTS` supplies the same entries. |
 | `collect [-c PATH] [--api-key-file PATH]` | Run the opt-in request history recorder in the foreground. Stop with Ctrl+C. Uses the saved config when `-c` is omitted. |
 
 Keep key files outside version control and readable only by your user (`chmod
@@ -333,10 +364,11 @@ trusted networks. Authentication during discovery is never attempted.
 
 ## Troubleshooting
 
-- **No engines found:** check the engine's metrics/status API locally. Try
-  `scan --port PORT` or set `--endpoint` manually. Plain stock Ollama can have
-  `/api/ps` without `/metrics`. TLS-only or authenticated discovery may require
-  manual config.
+- **No engines found:** scan reports the hosts and ports it probed. Check the
+  engine's metrics/status API locally, try `scan --port PORT`, or point scan at
+  the engine directly with `scan --endpoint name=engine:http://host:port` (or
+  `LLMTOP_SCAN_ENDPOINTS`). Plain stock Ollama can have `/api/ps` without
+  `/metrics`. TLS-only or authenticated discovery may require manual config.
 - **Unavailable or HTTP 401/403:** check the base URL, exporter and permissions.
   For oMLX, a server key may be required; use a key file, not URL parameters.
 - **Flat/blank graph:** wait for two samples and active traffic. Missing/reset

@@ -16,5 +16,8 @@ try {
 }
 
 if (process.env.LLMTOP_SKIP_SCAN !== "1") {
-  spawnSync(exe, ["scan", "--write"], { stdio: "ignore", timeout: 5000 });
+  // Explicit-endpoint probes are sequential (~700 ms per request), so an
+  // unreachable oMLX endpoint alone can take ~4 s; cap well above one
+  // endpoint but still bound the install.
+  spawnSync(exe, ["scan", "--write"], { stdio: "ignore", timeout: 30000 });
 }

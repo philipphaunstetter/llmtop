@@ -86,11 +86,17 @@ enum Command {
         /// Print detections in JSON format.
         #[arg(long)]
         json: bool,
-        /// Probe this DNS name or IP address.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// Verify NAME=ENGINE:URL (vllm, sglang, ollama, omlx) instead of
+        /// host/port discovery; repeatable. Entries may also come from
+        /// LLMTOP_SCAN_ENDPOINTS (whitespace-separated); cannot combine with
+        /// --host or --port.
+        #[arg(long = "endpoint", value_name = "NAME=ENGINE:URL")]
+        endpoints: Vec<Endpoint>,
+        /// Probe this DNS name or IP address (default 127.0.0.1).
+        #[arg(long, conflicts_with = "endpoints")]
+        host: Option<String>,
         /// Probe only this port (repeat to select multiple ports).
-        #[arg(long = "port", value_name = "PORT")]
+        #[arg(long = "port", value_name = "PORT", conflicts_with = "endpoints")]
         ports: Vec<u16>,
     },
 }
@@ -261,9 +267,10 @@ fn main() -> Result<()> {
             write,
             force,
             json,
+            endpoints,
             host,
             ports,
-        }) => return scan::run(host, ports, *write, *force, *json),
+        }) => return scan::run(host.as_deref(), ports, endpoints, *write, *force, *json),
         Some(Command::Collect {
             config,
             api_key_file,
