@@ -570,6 +570,16 @@ impl Collector {
             .transpose()?;
         let stats: OmlxStats = match status {
             Some(response) if response.status() != StatusCode::NOT_FOUND => {
+                if matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    anyhow::bail!(
+                        "api/status returned HTTP {}; requires API key: set api_key_file or \
+                         rerun `llmtop scan`",
+                        response.status()
+                    );
+                }
                 Self::decode(Self::check_status(response, "api/status")?)?
             }
             _ => {

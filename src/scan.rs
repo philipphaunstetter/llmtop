@@ -4,11 +4,17 @@ use crate::{
     http, sources,
 };
 use anyhow::{Context, Result, ensure};
-use reqwest::{Url, blocking::Client};
+use reqwest::{
+    Url,
+    blocking::Client,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::BTreeSet,
-    io::Write,
+    collections::{BTreeMap, BTreeSet},
+    io::{IsTerminal, Write},
     net::Ipv6Addr,
     path::{Path, PathBuf},
     str::FromStr,
@@ -508,10 +514,12 @@ fn identify_paths(engine: Engine) -> &'static [&'static str] {
 
 /// Verify one explicit endpoint. An endpoint that only answers with
 /// authentication is reported but never verified, and probes that fingerprint
-/// a different engine fail the endpoint.
+/// a different engine fail the endpoint. `auth_required` marks the shape
+/// every identifying path answered 401/403 — the only failure the guided key
+/// setup acts on.
 enum Outcome {
     Verified(Found),
-    Failed(String),
+    Failed { reason: String, auth_required: bool },
 }
 
 fn verify(client: &Client, endpoint: &Explicit) -> Outcome {
@@ -529,11 +537,14 @@ fn verify(client: &Client, endpoint: &Explicit) -> Outcome {
                 if let Some(engine) = fingerprint(path, body.as_deref())
                     && engine != declared
                 {
-                    return Outcome::Failed(format!(
-                        "declared {} but the endpoint identified as {}",
-                        declared.slug(),
-                        engine.slug()
-                    ));
+                    return Outcome::Failed {
+                        reason: format!(
+                            "declared {} but the endpoint identified as {}",
+                            declared.slug(),
+                            engine.slug()
+                        ),
+                        auth_required: false,
+                    };
                 }
             }
             Probe::Auth => auths += 1,
@@ -554,11 +565,12 @@ fn verify(client: &Client, endpoint: &Explicit) -> Outcome {
         });
     }
     if auths == paths.len() {
-        return Outcome::Failed(
-            "reachable but requires authentication; scan never sends credentials \
+        return Outcome::Failed {
+            reason: "reachable but requires authentication; scan never sends credentials \
              — configure it manually with api_key_file"
                 .to_owned(),
-        );
+            auth_required: true,
+        };
     }
     let reason = match unreachable {
         Some(message) => format!("connection failed: {message}"),
@@ -575,7 +587,302 @@ fn verify(client: &Client, endpoint: &Explicit) -> Outcome {
         }
         None => "no identifying probe succeeded".to_owned(),
     };
-    Outcome::Failed(reason)
+    Outcome::Failed {
+        reason,
+        auth_required: false,
+    }
+}
+
+/// Hidden-entry attempts per endpoint before falling back, and the entry
+/// bound mirroring `http::read_key`'s 16 KiB key-file bound.
+const KEY_ATTEMPTS: usize = 3;
+const MAX_KEY_BYTES: usize = 16 * 1024;
+
+/// What a hidden-entry prompt yields: the entered line, or a decline
+/// (empty Enter, Esc, Ctrl-C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Entry {
+    Key(String),
+    Declined,
+}
+
+/// The prompt surface guided setup needs. Injectable so the whole decision
+/// logic — attempts, verification, decline, fallback, overwrite confirmation
+/// — is unit-testable without a terminal; `TtyPrompt` is the only
+/// production implementation.
+trait Prompt {
+    /// Ask `question` and read one hidden (non-echoed) line.
+    fn enter(&mut self, question: &str) -> Entry;
+    /// y/n confirmation; anything but an explicit yes declines.
+    fn confirm(&mut self, question: &str) -> bool {
+        matches!(
+            self.enter(question),
+            Entry::Key(answer) if answer == "y" || answer.eq_ignore_ascii_case("yes")
+        )
+    }
+}
+
+/// Restores the terminal on every exit path — raw mode off, cursor visible —
+/// including error and panic unwinding.
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Show);
+    }
+}
+
+/// The production `Prompt`: crossterm raw-mode hidden entry. The key is never
+/// echoed, printed or logged; Esc, Ctrl-C and an empty Enter decline. If raw
+/// mode cannot be enabled, or the event loop fails or panics, the entry
+/// declines rather than leaving the terminal broken (the guard restores state
+/// while unwinding).
+struct TtyPrompt;
+impl Prompt for TtyPrompt {
+    fn enter(&mut self, question: &str) -> Entry {
+        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+        eprint!("{question}");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if crossterm::terminal::enable_raw_mode().is_err() {
+            return Entry::Declined;
+        }
+        // Hide the cursor for the hidden entry; the guard shows it again on
+        // every exit path.
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::cursor::Hide);
+        let _guard = TerminalGuard;
+        let mut key = String::new();
+        let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                match event::read() {
+                    Ok(Event::Key(key_event)) if key_event.kind != KeyEventKind::Release => {
+                        match key_event.code {
+                            KeyCode::Enter => return true,
+                            KeyCode::Esc => return false,
+                            KeyCode::Char('c')
+                                if key_event.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                return false;
+                            }
+                            KeyCode::Backspace | KeyCode::Delete => {
+                                key.pop();
+                            }
+                            KeyCode::Char(c) if !c.is_control() && key.len() < MAX_KEY_BYTES => {
+                                key.push(c);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        }));
+        match entered {
+            Ok(true) => Entry::Key(key),
+            _ => Entry::Declined,
+        }
+    }
+}
+
+/// Outcome of one guided-setup run for one endpoint.
+#[derive(Debug)]
+enum GuidedOutcome {
+    /// Key verified and stored. `key_file` is the config-relative path
+    /// (`./<name>.key`) for the written config; `model` is the first model
+    /// from the authenticated listing, reported in the normal output only.
+    Stored {
+        key_file: String,
+        model: Option<String>,
+    },
+    /// Nothing stored; the message explains why and how to proceed manually.
+    Fallback(String),
+}
+
+fn key_not_stored(name: &str, reason: &str) -> String {
+    format!(
+        "{name}: API key not stored ({reason}); set api_key_file manually to monitor this endpoint"
+    )
+}
+
+/// A key file name must stay one safe path component inside the config
+/// directory. Endpoint names already satisfy `sources::Config::validate`'s
+/// rules (1–128 bytes, no '=', no control characters); this adds the
+/// filename-specific checks and rejects traversal.
+fn key_file_name(name: &str) -> Result<String> {
+    ensure!(
+        sources::valid_name(name)
+            && !name.contains('/')
+            && !name.contains('\\')
+            && name != "."
+            && name != "..",
+        "endpoint name {name:?} is not safe as a key-file name"
+    );
+    Ok(format!("{name}.key"))
+}
+
+/// Store the key in a private file: refuse symlinks (never follow or
+/// replace), confirm before overwriting an existing regular file, and
+/// enforce mode 0600 on every path.
+fn store_key_file(path: &Path, key: &str, prompt: &mut dyn Prompt) -> Result<()> {
+    // The config directory may not exist yet; write_config creates it too.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let fresh = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "{} is a symlink; refusing to write through it",
+                path.display()
+            );
+        }
+        Ok(meta) if meta.is_file() => {
+            if !prompt.confirm(&format!(
+                "{} already exists; overwrite it? [y/N] ",
+                path.display()
+            )) {
+                anyhow::bail!("keeping the existing {}", path.display());
+            }
+            false
+        }
+        Ok(_) => anyhow::bail!("{} is not a regular file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if fresh {
+        options.create_new(true);
+    } else {
+        options.truncate(true);
+    }
+    // Creation with 0600 where the platform supports it; the explicit mode
+    // below covers pre-existing files and umask edge cases.
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    file.write_all(key.as_bytes())?;
+    file.flush()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot set mode 0600 on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Guided API-key setup for one auth-required oMLX endpoint: hidden entry,
+/// authenticated verification with at most `KEY_ATTEMPTS` tries, then a 0600
+/// key file next to the config and a config-relative `api_key_file`. Every
+/// decline, failed verification or storage problem falls back to today's
+/// write-without-key behavior; a failed key is never stored.
+fn guided_setup(
+    name: &str,
+    config: &Path,
+    prompt: &mut dyn Prompt,
+    mut verify: impl FnMut(&str) -> anyhow::Result<Option<String>>,
+) -> GuidedOutcome {
+    let Ok(file_name) = key_file_name(name) else {
+        return GuidedOutcome::Fallback(key_not_stored(
+            name,
+            "the endpoint name is not safe as a key-file name",
+        ));
+    };
+    let key_path = config.join(&file_name);
+    let question = format!(
+        "{name} requires an API key.\n\
+         Paste the key from your oMLX settings (admin → Settings). Entry is hidden: \
+         nothing is echoed or logged. Declining is safe — scan continues and stores \
+         no key. Enter on an empty line, Esc or Ctrl-C declines.\n\
+         API key: "
+    );
+    for attempt in 1..=KEY_ATTEMPTS {
+        let key = match prompt.enter(&question) {
+            Entry::Declined => return GuidedOutcome::Fallback(key_not_stored(name, "declined")),
+            Entry::Key(key) if key.trim().is_empty() => {
+                return GuidedOutcome::Fallback(key_not_stored(name, "declined"));
+            }
+            Entry::Key(key) => key,
+        };
+        match verify(&key) {
+            Ok(model) => {
+                return match store_key_file(&key_path, &key, prompt) {
+                    Ok(()) => GuidedOutcome::Stored {
+                        key_file: format!("./{file_name}"),
+                        model,
+                    },
+                    Err(e) => GuidedOutcome::Fallback(key_not_stored(name, &format!("{e:#}"))),
+                };
+            }
+            Err(e) if attempt < KEY_ATTEMPTS => {
+                eprintln!(
+                    "{name}: that key was not accepted ({e:#}); {} attempt(s) left.",
+                    KEY_ATTEMPTS - attempt
+                );
+            }
+            Err(e) => {
+                return GuidedOutcome::Fallback(key_not_stored(
+                    name,
+                    &format!("the key was not accepted after {KEY_ATTEMPTS} attempts ({e:#})"),
+                ));
+            }
+        }
+    }
+    GuidedOutcome::Fallback(key_not_stored(name, "no key entered"))
+}
+
+/// Authenticated GET of `api/status`; any 2xx verifies the key (the owner's
+/// oMLX answered 200, and any success is accepted), followed by a
+/// best-effort authenticated model listing for the normal scan output.
+fn verify_stored_key(client: &Client, url: &Url, key: &str) -> Result<Option<String>> {
+    let auth = http::bearer(url, key)?;
+    let target = url.join("api/status").context("invalid api/status path")?;
+    let response = client
+        .get(target)
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .context("the API-key verification request failed")?;
+    ensure!(response.status().is_success(), "HTTP {}", response.status());
+    Ok(authenticated_model(client, url, &auth))
+}
+
+/// Best-effort first model id from authenticated `/v1/models`; reported in
+/// the normal output only, never stored anywhere new.
+fn authenticated_model(client: &Client, url: &Url, auth: &HeaderValue) -> Option<String> {
+    let target = url.join("v1/models").ok()?;
+    let response = client
+        .get(target)
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = http::body(response, http::JSON_BYTES).ok()?;
+    let list: ModelList = serde_json::from_slice(&bytes).ok()?;
+    list.data.into_iter().next().map(|m| m.id)
+}
+
+/// Run the guided setup for one endpoint, or report why it cannot run. The
+/// bearer rule (loopback HTTP, HTTPS elsewhere) is transport policy, not a
+/// wrong key: fail fast instead of burning three prompts.
+fn offer_guided_setup(client: &Client, url: &Url, name: &str, config: &Path) -> GuidedOutcome {
+    if let Err(e) = http::bearer(url, "check") {
+        return GuidedOutcome::Fallback(key_not_stored(name, &format!("{e:#}")));
+    }
+    guided_setup(name, config, &mut TtyPrompt, |key| {
+        verify_stored_key(client, url, key)
+    })
+}
+
+/// The auth test's verdict: only 401/403 on `api/status` marks an endpoint as
+/// keyed; 2xx, 404 and unreachable all mean today's behavior.
+fn needs_key(probe: &Probe) -> bool {
+    matches!(probe, Probe::Auth)
 }
 
 fn summarize_ports(ports: &[u16]) -> String {
@@ -633,25 +940,36 @@ pub fn config_path() -> Option<PathBuf> {
     crate::settings::xdg_path("config.toml")
 }
 
-fn render_config(found: &[Found]) -> Result<String> {
+fn render_config(found: &[Found], key_files: &BTreeMap<String, String>) -> Result<String> {
     #[derive(Serialize)]
     struct Output {
         endpoints: Vec<sources::Endpoint>,
     }
-    let body = toml::to_string_pretty(&Output {
-        endpoints: found.iter().map(Found::to_endpoint).collect(),
-    })?;
+    let mut endpoints: Vec<_> = found.iter().map(Found::to_endpoint).collect();
+    for endpoint in &mut endpoints {
+        // Only the key file's path is written, never the key itself; the
+        // relative path resolves against the config file's directory.
+        if let Some(key_file) = key_files.get(&endpoint.name) {
+            endpoint.api_key_file = Some(PathBuf::from(key_file));
+        }
+    }
+    let body = toml::to_string_pretty(&Output { endpoints })?;
     Ok(format!(
         "# Generated by `llmtop scan`. No credentials or collector commands are written.\n{body}"
     ))
 }
 
-fn write_config(found: &[Found], path: &Path, force: bool) -> Result<()> {
+fn write_config(
+    found: &[Found],
+    key_files: &BTreeMap<String, String>,
+    path: &Path,
+    force: bool,
+) -> Result<()> {
     ensure!(!found.is_empty(), "no engines detected; config not written");
     let parent = path.parent().context("missing config directory")?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(render_config(found)?.as_bytes())?;
+    temp.write_all(render_config(found, key_files)?.as_bytes())?;
     if force {
         temp.persist(path)
             .with_context(|| format!("cannot replace {}", path.display()))?;
@@ -681,10 +999,17 @@ pub fn run(
     let env_raw = std::env::var(SCAN_ENDPOINTS_ENV).ok();
     let endpoints = combine(cli_endpoints, env_raw.as_deref())
         .with_context(|| format!("check --endpoint and {SCAN_ENDPOINTS_ENV}"))?;
+    // Guided key setup is interactive-only: it fires with --write when stdin
+    // and stdout are terminals, and never with --json. Outside this gate the
+    // auth test that feeds it is skipped entirely, so unattended runs (CI,
+    // the npm postinstall scan, --json) stay byte-identical.
+    let guided =
+        write && !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut key_files: BTreeMap<String, String> = BTreeMap::new();
     let found = if endpoints.is_empty() {
         let host = host.unwrap_or("127.0.0.1");
         let plan = plan(host, ports)?;
-        let found = discover(&plan, timeout)?;
+        let mut found = discover(&plan, timeout)?;
         if found.is_empty() {
             if !json {
                 println!(
@@ -694,6 +1019,36 @@ pub fn run(
             }
             eprint!("{}", discovery_diagnostics(&plan));
         }
+        if guided
+            && found.iter().any(|f| f.engine == Engine::Omlx)
+            && let Some(config) = config_path()
+            && let Some(config_dir) = config.parent()
+        {
+            let client = http::client(timeout)?;
+            for f in found.iter_mut() {
+                if f.engine != Engine::Omlx {
+                    continue;
+                }
+                let Ok(url) = Url::parse(&f.url) else {
+                    continue;
+                };
+                // One explicit auth test per discovered oMLX: 401/403 means
+                // the endpoint is keyed and worth offering the guided setup.
+                if !needs_key(&probe_url(&client, &url, "api/status")) {
+                    continue;
+                }
+                let name = f.name.clone();
+                match offer_guided_setup(&client, &url, &name, config_dir) {
+                    GuidedOutcome::Stored { key_file, model } => {
+                        key_files.insert(name, key_file);
+                        if model.is_some() {
+                            f.model = model;
+                        }
+                    }
+                    GuidedOutcome::Fallback(message) => eprintln!("{message}"),
+                }
+            }
+        }
         found
     } else {
         ensure!(
@@ -702,20 +1057,56 @@ pub fn run(
         );
         let client = http::client(timeout)?;
         let mut found = Vec::new();
-        let mut failures = Vec::new();
+        let mut failures: Vec<(&Explicit, String, Option<String>)> = Vec::new();
         for endpoint in &endpoints {
             match verify(&client, endpoint) {
                 Outcome::Verified(detected) => found.push(detected),
-                Outcome::Failed(reason) => failures.push((endpoint, reason)),
+                Outcome::Failed {
+                    reason,
+                    auth_required,
+                } => {
+                    let mut warning = None;
+                    if guided
+                        && auth_required
+                        && endpoint.engine == Engine::Omlx
+                        && let Some(config) = config_path()
+                        && let Some(config_dir) = config.parent()
+                    {
+                        // The verify() probes above already established the
+                        // auth-required shape; no extra request is needed.
+                        match offer_guided_setup(
+                            &client,
+                            endpoint.url(),
+                            &endpoint.name,
+                            config_dir,
+                        ) {
+                            GuidedOutcome::Stored { key_file, model } => {
+                                key_files.insert(endpoint.name.clone(), key_file);
+                                found.push(Found {
+                                    name: endpoint.name.clone(),
+                                    engine: endpoint.engine,
+                                    url: endpoint.url().as_str().trim_end_matches('/').to_owned(),
+                                    model,
+                                });
+                                continue;
+                            }
+                            GuidedOutcome::Fallback(message) => warning = Some(message),
+                        }
+                    }
+                    failures.push((endpoint, reason, warning));
+                }
             }
         }
-        for (endpoint, reason) in &failures {
+        for (endpoint, reason, warning) in &failures {
             eprintln!(
                 "{} ({}): {}",
                 crate::ui::safe(&endpoint.name),
                 endpoint.engine.slug(),
                 crate::ui::safe(reason)
             );
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
         }
         if !failures.is_empty() {
             eprint!("{}", hint_block());
@@ -748,7 +1139,7 @@ pub fn run(
     if write {
         let path = config_path()
             .context("cannot determine config directory; set HOME or XDG_CONFIG_HOME")?;
-        write_config(&found, &path, force)?;
+        write_config(&found, &key_files, &path, force)?;
         eprintln!("Wrote {}", path.display());
     }
     Ok(())
@@ -1026,12 +1417,12 @@ mod tests {
             url: "http://127.0.0.1:11434".into(),
             model: Some("not persisted".into()),
         }];
-        assert!(write_config(&[], &path, true).is_err());
+        assert!(write_config(&[], &BTreeMap::new(), &path, true).is_err());
         assert!(!path.exists());
         std::fs::write(&path, "keep this").unwrap();
-        assert!(write_config(&found, &path, false).is_err());
+        assert!(write_config(&found, &BTreeMap::new(), &path, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep this");
-        write_config(&found, &path, true).unwrap();
+        write_config(&found, &BTreeMap::new(), &path, true).unwrap();
         assert!(
             !std::fs::read_to_string(&path)
                 .unwrap()
@@ -1040,5 +1431,329 @@ mod tests {
         let config = sources::read_config(&path).unwrap();
         assert_eq!(config.endpoints[0].engine, "ollama");
         assert_eq!(config.endpoints[0].url, "http://127.0.0.1:11434");
+    }
+
+    #[test]
+    fn written_config_references_the_stored_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let found = [found("omlx-8000", Engine::Omlx, "http://127.0.0.1:8000")];
+        let mut key_files = BTreeMap::new();
+        key_files.insert("omlx-8000".to_owned(), "./omlx-8000.key".to_owned());
+        write_config(&found, &key_files, &path, true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("api_key_file = \"./omlx-8000.key\""));
+        // The relative path resolves against the config file's directory and
+        // reads back as the stored key.
+        std::fs::write(dir.path().join("omlx-8000.key"), "round-trip-key").unwrap();
+        let config = sources::read_config(&path).unwrap();
+        let resolved = config.endpoints[0].api_key_file.clone().unwrap();
+        assert!(resolved.starts_with(dir.path()));
+        assert!(resolved.to_string_lossy().ends_with("omlx-8000.key"));
+        assert_eq!(crate::http::read_key(&resolved).unwrap(), "round-trip-key");
+        // Without a guided setup, no key file is referenced.
+        write_config(&found, &BTreeMap::new(), &path, true).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("api_key_file")
+        );
+    }
+
+    /// Prompt double: scripted entries and confirmations; anything not
+    /// scripted declines. Records every question asked.
+    #[derive(Default)]
+    struct ScriptedPrompt {
+        entries: std::collections::VecDeque<Entry>,
+        confirms: std::collections::VecDeque<bool>,
+        questions: Vec<String>,
+    }
+    impl Prompt for ScriptedPrompt {
+        fn enter(&mut self, question: &str) -> Entry {
+            self.questions.push(question.to_owned());
+            self.entries.pop_front().unwrap_or(Entry::Declined)
+        }
+        fn confirm(&mut self, question: &str) -> bool {
+            self.questions.push(question.to_owned());
+            self.confirms.pop_front().unwrap_or(false)
+        }
+    }
+
+    /// Verifier double: keys in `good` verify with a model; everything else
+    /// fails like a wrong key. Records every attempted key.
+    struct Verifier {
+        good: Vec<String>,
+        attempted: Vec<String>,
+    }
+    impl Verifier {
+        fn new(good: &[&str]) -> Self {
+            Self {
+                good: good.iter().map(|g| (*g).to_owned()).collect(),
+                attempted: Vec::new(),
+            }
+        }
+        fn check(&mut self, key: &str) -> anyhow::Result<Option<String>> {
+            self.attempted.push(key.to_owned());
+            if self.good.iter().any(|good| good == key) {
+                Ok(Some("guided-model".to_owned()))
+            } else {
+                anyhow::bail!("HTTP 401 Unauthorized")
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn key_file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn guided_setup_verifies_the_first_attempt_and_stores_a_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prompt = ScriptedPrompt::default();
+        prompt.entries.push_back(Entry::Key("good-key".into()));
+        let mut verifier = Verifier::new(&["good-key"]);
+        let outcome = guided_setup("omlx-8000", dir.path(), &mut prompt, |key| {
+            verifier.check(key)
+        });
+        match outcome {
+            GuidedOutcome::Stored { key_file, model } => {
+                assert_eq!(key_file, "./omlx-8000.key");
+                assert_eq!(model.as_deref(), Some("guided-model"));
+            }
+            GuidedOutcome::Fallback(message) => panic!("unexpected fallback: {message}"),
+        }
+        assert_eq!(verifier.attempted, ["good-key"]);
+        let key_path = dir.path().join("omlx-8000.key");
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "good-key");
+        #[cfg(unix)]
+        assert_eq!(key_file_mode(&key_path), 0o600);
+        // The question explains where the key comes from, that entry is
+        // hidden, and that declining is safe.
+        assert_eq!(prompt.questions.len(), 1);
+        let question = &prompt.questions[0];
+        assert!(question.contains("omlx-8000 requires an API key"));
+        assert!(question.contains("oMLX settings"));
+        assert!(question.contains("hidden"));
+        assert!(question.contains("Declining is safe"));
+    }
+
+    #[test]
+    fn guided_setup_reprompts_and_falls_back_after_three_wrong_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prompt = ScriptedPrompt::default();
+        for _ in 0..3 {
+            prompt.entries.push_back(Entry::Key("wrong".into()));
+        }
+        let mut verifier = Verifier::new(&["right"]);
+        let outcome = guided_setup("omlx-8000", dir.path(), &mut prompt, |key| {
+            verifier.check(key)
+        });
+        match &outcome {
+            GuidedOutcome::Fallback(message) => assert!(
+                message.contains("API key not stored") && message.contains("3 attempts"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected fallback, got {other:?}"),
+        }
+        assert_eq!(verifier.attempted, ["wrong", "wrong", "wrong"]);
+        assert!(!dir.path().join("omlx-8000.key").exists());
+        // Wrong-then-correct verifies on the second attempt.
+        let mut prompt = ScriptedPrompt::default();
+        prompt.entries.push_back(Entry::Key("wrong".into()));
+        prompt.entries.push_back(Entry::Key("right".into()));
+        let mut verifier = Verifier::new(&["right"]);
+        let outcome = guided_setup("omlx-8001", dir.path(), &mut prompt, |key| {
+            verifier.check(key)
+        });
+        match &outcome {
+            GuidedOutcome::Stored { key_file, .. } => {
+                assert_eq!(key_file, "./omlx-8001.key");
+            }
+            other => panic!("expected stored, got {other:?}"),
+        }
+        assert_eq!(verifier.attempted, ["wrong", "right"]);
+    }
+
+    #[test]
+    fn guided_setup_declines_are_safe_fallbacks() {
+        for entry in [
+            Entry::Declined,
+            Entry::Key(String::new()),
+            Entry::Key("   ".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut prompt = ScriptedPrompt::default();
+            prompt.entries.push_back(entry.clone());
+            let mut verifier = Verifier::new(&["right"]);
+            let outcome = guided_setup("omlx-8000", dir.path(), &mut prompt, |key| {
+                verifier.check(key)
+            });
+            match &outcome {
+                GuidedOutcome::Fallback(message) => assert!(
+                    message.contains("API key not stored") && message.contains("declined"),
+                    "unexpected message: {message}"
+                ),
+                other => panic!("{entry:?} must decline, got {other:?}"),
+            }
+            assert!(verifier.attempted.is_empty());
+            assert!(!dir.path().join("omlx-8000.key").exists());
+        }
+    }
+
+    #[test]
+    fn guided_setup_overwrite_requires_confirmation() {
+        for (confirm, expected) in [(true, "good-key"), (false, "old-key")] {
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("omlx-8000.key");
+            std::fs::write(&key_path, "old-key").unwrap();
+            let mut prompt = ScriptedPrompt::default();
+            prompt.entries.push_back(Entry::Key("good-key".into()));
+            prompt.confirms.push_back(confirm);
+            let mut verifier = Verifier::new(&["good-key"]);
+            let outcome = guided_setup("omlx-8000", dir.path(), &mut prompt, |key| {
+                verifier.check(key)
+            });
+            if confirm {
+                match &outcome {
+                    GuidedOutcome::Stored { .. } => {}
+                    other => panic!("confirmed overwrite must store, got {other:?}"),
+                }
+                assert_eq!(std::fs::read_to_string(&key_path).unwrap(), expected);
+                #[cfg(unix)]
+                assert_eq!(key_file_mode(&key_path), 0o600);
+            } else {
+                match &outcome {
+                    GuidedOutcome::Fallback(message) => assert!(
+                        message.contains("API key not stored") && message.contains("keeping"),
+                        "unexpected message: {message}"
+                    ),
+                    other => panic!("declined overwrite must fall back, got {other:?}"),
+                }
+                assert_eq!(std::fs::read_to_string(&key_path).unwrap(), expected);
+            }
+            assert!(prompt.questions.iter().any(|q| q.contains("overwrite it?")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guided_setup_refuses_symlinks_and_unsafe_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.key");
+        std::fs::write(&target, "do-not-touch").unwrap();
+        let link = dir.path().join("omlx-8000.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut prompt = ScriptedPrompt::default();
+        prompt.entries.push_back(Entry::Key("good-key".into()));
+        let mut verifier = Verifier::new(&["good-key"]);
+        let outcome = guided_setup("omlx-8000", dir.path(), &mut prompt, |key| {
+            verifier.check(key)
+        });
+        match &outcome {
+            GuidedOutcome::Fallback(message) => assert!(
+                message.contains("API key not stored") && message.contains("symlink"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("symlink must be refused, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "do-not-touch");
+        assert!(link.is_symlink());
+        // Unsafe endpoint names are rejected before any prompt.
+        let mut prompt = ScriptedPrompt::default();
+        let mut verifier = Verifier::new(&["good-key"]);
+        let outcome = guided_setup("../evil", dir.path(), &mut prompt, |key| {
+            verifier.check(key)
+        });
+        match &outcome {
+            GuidedOutcome::Fallback(message) => assert!(
+                message.contains("API key not stored") && message.contains("key-file name"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("unsafe name must be refused, got {other:?}"),
+        }
+        assert!(prompt.questions.is_empty());
+        assert!(verifier.attempted.is_empty());
+    }
+
+    #[test]
+    fn key_file_names_reject_unsafe_components() {
+        assert_eq!(key_file_name("omlx-8000").unwrap(), "omlx-8000.key");
+        assert_eq!(key_file_name("mac mini").unwrap(), "mac mini.key");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\\\b",
+            "na=me",
+            "control\u{1}name",
+            &"x".repeat(129),
+        ] {
+            assert!(key_file_name(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn auth_test_classifies_probe_results() {
+        assert!(needs_key(&Probe::Auth));
+        assert!(!needs_key(&Probe::Success(None)));
+        assert!(!needs_key(&Probe::Status(404)));
+        assert!(!needs_key(&Probe::Unreachable("connection refused".into())));
+    }
+
+    /// One canned HTTP response on the first loopback connection, then the
+    /// thread ends and the listener closes.
+    fn canned(status_line: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(status_line.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn auth_test_maps_http_statuses_to_the_guided_verdict() {
+        for (response, keyed) in [
+            (
+                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 500 Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+        ] {
+            let (port, handle) = canned(response);
+            let url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = http::client(Duration::from_millis(700)).unwrap();
+            assert_eq!(
+                needs_key(&probe_url(&client, &url, "api/status")),
+                keyed,
+                "{response:?}"
+            );
+            handle.join().unwrap();
+        }
     }
 }

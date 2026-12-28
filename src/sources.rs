@@ -49,6 +49,16 @@ fn default_limit() -> u64 {
     100
 }
 
+/// Name rules for endpoints and sources: 1–128 bytes, no '=' and no control
+/// characters. Shared with scan's key-file naming so a configured name is
+/// always usable (or safely rejected) as a file name.
+pub fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 128
+        && !name.contains('=')
+        && !name.chars().any(char::is_control)
+}
+
 pub fn read_config(path: &Path) -> Result<Config> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let text = String::from_utf8(crate::http::read_bounded(file, 1024 * 1024)?)
@@ -90,10 +100,7 @@ impl Config {
             .chain(self.gateways.iter().map(|g| &g.name))
         {
             ensure!(
-                !name.trim().is_empty()
-                    && name.len() <= 128
-                    && !name.contains('=')
-                    && !name.chars().any(char::is_control),
+                valid_name(name),
                 "endpoint/source names must be 1–128 bytes without '=' or control characters"
             );
             ensure!(names.insert(name), "duplicate endpoint/source name: {name}");
