@@ -31,8 +31,78 @@ fn listen_ports() -> BTreeSet<u16> {
             .flat_map(|text| parse_proc_net_tcp(&text))
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        lsof_listen_ports().into_iter().collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     BTreeSet::new()
+}
+
+/// Listening TCP ports from `lsof` on macOS: same-user processes are visible
+/// without root. Any failure mode — missing binary, an error, a nonzero exit
+/// or a wall-clock timeout — yields nothing, and `plan()` keeps the default
+/// ports. The bounded wait (2 s for the output, then a short bound to reap)
+/// guarantees a stuck `lsof` cannot hang `scan`.
+#[cfg(target_os = "macos")]
+fn lsof_listen_ports() -> Vec<u16> {
+    use std::{io::Read, process::Stdio};
+    const LSOF_TIMEOUT: Duration = Duration::from_secs(2);
+    const REAP_TIMEOUT: Duration = Duration::from_millis(100);
+    let Ok(mut child) = std::process::Command::new("lsof")
+        .args(["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fpn"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    // Read on a helper thread so the main thread can bound the wait; killing
+    // the child also unblocks the read through the closed pipe.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            let _ = tx.send(text);
+        });
+    }
+    let ports = match rx.recv_timeout(LSOF_TIMEOUT) {
+        Ok(text) => parse_lsof_listen(&text),
+        Err(_) => Vec::new(),
+    };
+    // Reap within a short bound; SIGKILL on a finished or stuck child loses
+    // nothing already read. A failed exit contributes no ports.
+    let deadline = std::time::Instant::now() + REAP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return if status.success() { ports } else { Vec::new() },
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                return Vec::new();
+            }
+        }
+    }
+}
+
+/// Ports from `lsof -Fpn` output: `p<pid>` lines carry no port; each `n` line
+/// is `addr:port` (possibly with a protocol prefix or a ` (LISTEN)`-style
+/// state suffix), so the port is whatever parses after the LAST `:`. Lines
+/// that do not parse are skipped; duplicates are deduped by the caller's
+/// `BTreeSet`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_listen(content: &str) -> Vec<u16> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let field = line.strip_prefix('n')?;
+            let field = field.split_once(" (").map_or(field, |(head, _)| head);
+            u16::from_str(field.rsplit_once(':')?.1).ok()
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -78,6 +148,13 @@ fn detect_engine(body: &str) -> Option<Engine> {
     engines.all(|engine| engine == first).then_some(first)
 }
 
+/// True when the `<title>` element contains "omlx" as a standalone brand
+/// token, delimited by the ends of the title or a non-alphanumeric character.
+/// This matches the real oMLX admin titles — "Login - oMLX Admin", "Setup -
+/// oMLX Admin", "Dashboard - oMLX Admin", "Chat - oMLX Admin" — and longer
+/// forms such as a bare "oMLX" or "oMLX - Dashboard", while rejecting the
+/// token embedded in a longer word. Body text never counts: only the title
+/// element is examined.
 fn detect_omlx(body: &str) -> bool {
     let page = body.to_ascii_lowercase();
     let Some((_, rest)) = page.split_once("<title>") else {
@@ -85,7 +162,19 @@ fn detect_omlx(body: &str) -> bool {
     };
     rest.split_once("</title>").is_some_and(|(title, _)| {
         let title = title.trim();
-        title == "omlx" || title.starts_with("omlx ")
+        let bytes = title.as_bytes();
+        let mut start = 0;
+        while let Some(offset) = title[start..].find("omlx") {
+            let at = start + offset;
+            let ends = at + "omlx".len();
+            let delimited = (at == 0 || !bytes[at - 1].is_ascii_alphanumeric())
+                && (ends == bytes.len() || !bytes[ends].is_ascii_alphanumeric());
+            if delimited {
+                return true;
+            }
+            start = at + 1;
+        }
+        false
     })
 }
 
@@ -225,6 +314,17 @@ struct Plan {
     listening: usize,
 }
 
+/// The default ports plus what socket enumeration adds: deduped against the
+/// defaults and capped at `MAX_PORTS` in total. The count of ports enumeration
+/// contributed is diagnostics only.
+fn merge_listening(listening: &BTreeSet<u16>) -> (BTreeSet<u16>, usize) {
+    let mut ports: BTreeSet<u16> = PORTS.iter().copied().collect();
+    let room = MAX_PORTS - ports.len();
+    let extra: Vec<_> = listening.difference(&ports).copied().take(room).collect();
+    ports.extend(extra.iter().copied());
+    (ports, extra.len())
+}
+
 /// The other loopback stack for a loopback host: `[::1]` for IPv4 loopback and
 /// `localhost`, `127.0.0.1` for IPv6 loopback. `None` for non-loopback hosts.
 fn loopback_sibling(host: &str) -> Option<&'static str> {
@@ -242,15 +342,13 @@ fn plan(host: &str, explicit_ports: &[u16]) -> Result<Plan> {
     let base = base_url(host)?;
     let mut listening = 0;
     let mut ports: BTreeSet<u16> = if explicit_ports.is_empty() {
-        let mut ports: BTreeSet<_> = PORTS.iter().copied().collect();
         if base.host_str().is_some_and(http::is_loopback) {
-            let extra = listen_ports();
-            let room = MAX_PORTS - ports.len();
-            let extra: Vec<_> = extra.difference(&ports).copied().take(room).collect();
-            listening = extra.len();
-            ports.extend(extra);
+            let (merged, added) = merge_listening(&listen_ports());
+            listening = added;
+            merged
+        } else {
+            PORTS.iter().copied().collect()
         }
-        ports
     } else {
         explicit_ports.iter().copied().collect()
     };
@@ -685,6 +783,41 @@ mod tests {
     }
 
     #[test]
+    fn omlx_detection_matches_the_brand_token_in_the_title_only() {
+        // The real oMLX admin titles, plus the shapes that matched before.
+        for title in [
+            "Login - oMLX Admin",
+            "Setup - oMLX Admin",
+            "Dashboard - oMLX Admin",
+            "Chat - oMLX Admin",
+            "oMLX",
+            "omlx",
+            "oMLX - Dashboard",
+            "LOGIN - OMLX ADMIN",
+            "Omlx Setup",
+        ] {
+            assert!(
+                detect_omlx(&format!("<html><head><title>{title}</title></head></html>")),
+                "{title:?} must be recognized"
+            );
+        }
+        // The token embedded in a longer word, an empty or missing title, and
+        // brand mentions outside the title element are all rejected.
+        for body in [
+            "<title>xomlx</title>",
+            "<title>omlxadmin</title>",
+            "<title>my-omlxadmin console</title>",
+            "<title></title>",
+            "<title>   </title>",
+            "<html>oMLX</html>",
+            "<title>Status</title> mentions oMLX",
+            "oMLX <title>Status</title>",
+        ] {
+            assert!(!detect_omlx(body), "{body:?} must not be recognized");
+        }
+    }
+
+    #[test]
     fn omlx_status_recognition_mirrors_the_adapter() {
         assert!(is_omlx_status(br#"{"total_requests": 4}"#));
         assert!(is_omlx_status(
@@ -838,6 +971,39 @@ mod tests {
     fn parses_listening_ports_from_proc_net() {
         let content = "header\n0: 0100007F:1F40 00000000:0000 0A rest\n1: 0100007F:0BB8 00000000:0000 01 rest\n2: 00000000:1F90 00000000:0000 0A rest";
         assert_eq!(parse_proc_net_tcp(content), [8000, 8080]);
+    }
+
+    #[test]
+    fn parses_listening_ports_from_lsof_fixtures() {
+        // Observed `-Fpn` shape: `p<pid>` lines, then `n<addr>:<port>` with
+        // wildcard, IPv4 and bracketed IPv6 addresses; duplicates pass through
+        // the parser and are deduped by the caller's BTreeSet.
+        let observed =
+            "p2165\nn*:8787\np323977\nn127.0.0.1:33283\nn[::1]:8000\np9\nn127.0.0.1:8000\n";
+        assert_eq!(parse_lsof_listen(observed), [8787, 33283, 8000, 8000]);
+        // Defensive shapes: a protocol prefix and/or a trailing state suffix.
+        assert_eq!(
+            parse_lsof_listen("nTCP 127.0.0.1:8000\nnTCP *:8420 (LISTEN)\n"),
+            [8000, 8420]
+        );
+        // Garbage lines are skipped, never fatal; no ':' or a non-numeric port.
+        assert!(
+            parse_lsof_listen("p123\nn\nnofcolon\nn*:*\nn127.0.0.1:80x\nn99999999\nf10\nc2165\n")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn listening_ports_merge_dedupes_against_defaults_and_caps() {
+        // Default ports are not counted as contributed by enumeration.
+        let (ports, added) = merge_listening(&[8000, 8080, 9000, 11434].into_iter().collect());
+        assert_eq!(added, 1);
+        assert!(ports.contains(&9000));
+        assert_eq!(ports.len(), PORTS.len() + 1);
+        // Enumeration beyond the room is truncated at MAX_PORTS in total.
+        let (ports, added) = merge_listening(&(1000u16..=2000).collect());
+        assert_eq!(added, MAX_PORTS - PORTS.len());
+        assert_eq!(ports.len(), MAX_PORTS);
     }
 
     #[test]

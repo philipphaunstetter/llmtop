@@ -117,19 +117,25 @@ llmtop scan --write --force     # replace the whole config; back it up first
 ```
 
 Without `--port`, discovery tries common ports (11434, 8000, 8001, 8080,
-30000). On Linux loopback it also tries local TCP listening ports, up to 64
-ports in total. On macOS, or on another host, it does not enumerate listening
-sockets; specify `--port` for nonstandard ports. Loopback targets are also
-probed on the other loopback stack (`::1` alongside `127.0.0.1`), and one
-engine instance found on both yields a single entry. Probe only systems you
-own or administer. Discovery never sends credentials, follows redirects or
-discovers collector commands. It identifies engines from metric prefixes, an
-oMLX `/api/status` payload or a branded public oMLX admin page, not from the
-port number. Auth-only pages, HTTPS-only servers or responses over the 512 KiB
-discovery limit may require manual config. When nothing responds, scan reports
-the hosts and ports it probed and how to proceed. Empty detection never
-writes a config. `--json --write` keeps JSON on stdout and write diagnostics on
-stderr. An unsuccessful write returns a nonzero status.
+30000). On loopback it also enumerates local TCP listening sockets — from
+`/proc/net/tcp*` on Linux and from `lsof` (same-user processes, no extra
+privileges) on macOS — probing up to 64 ports in total; when enumeration is
+unavailable it falls back to the common ports. On another host it does not
+enumerate listening sockets; specify `--port` for nonstandard ports. Loopback
+targets are also probed on the other loopback stack (`::1` alongside
+`127.0.0.1`), and one engine instance found on both yields a single entry.
+Probe only systems you own or administer. Discovery never sends credentials,
+follows redirects or discovers collector commands. It identifies engines from
+metric prefixes, an oMLX `/api/status` payload or the title of a branded oMLX
+admin page — such as "Login - oMLX Admin" — not from the port number. An oMLX
+with an API key configured still answers its admin pages, so it is discovered
+through the branded login title and written without `api_key_file`; monitoring
+such a keyed endpoint requires `api_key_file`. Auth-only pages, HTTPS-only
+servers or responses over the 512 KiB discovery limit may require manual
+config. When nothing responds, scan reports the hosts and ports it probed and
+how to proceed. Empty detection never writes a config. `--json --write` keeps
+JSON on stdout and write diagnostics on stderr. An unsuccessful write returns
+a nonzero status.
 
 `--endpoint NAME=ENGINE:URL` skips host/port discovery and verifies those
 exact URLs instead (http or https, optional reverse-proxy path, no credentials,
