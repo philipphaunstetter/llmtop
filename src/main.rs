@@ -76,6 +76,11 @@ enum Command {
         api_key_file: Option<PathBuf>,
     },
     /// Check for supported inference engines over unauthenticated HTTP.
+    ///
+    /// With `--write` on a terminal, an oMLX endpoint that answers with
+    /// 401/403 offers a guided API-key setup: the key is entered hidden and
+    /// stored in a 0600 file next to the config. Declining writes the
+    /// endpoint without a key.
     Scan {
         /// Write detected endpoints to the default config file.
         #[arg(long)]

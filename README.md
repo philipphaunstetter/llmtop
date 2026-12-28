@@ -52,7 +52,9 @@ npm install -g ./newflow-llmtop-0.1.18.tgz
 ```
 
 The npm postinstall runs a best-effort local `scan --write`; it never replaces
-a saved config. Set `LLMTOP_SCAN_ENDPOINTS` to verify specific engines at
+a saved config and never prompts (its stdio is ignored, so the guided key
+setup below stays out of install runs). Set `LLMTOP_SCAN_ENDPOINTS` to verify
+specific engines at
 install time (see [Discovery](#discovery)). Explicit-endpoint probes are
 sequential, so the install-time scan is capped at 30 s; if it is exceeded or
 fails, run `llmtop scan --write` manually. Set `LLMTOP_SKIP_SCAN=1` or use
@@ -129,8 +131,10 @@ follows redirects or discovers collector commands. It identifies engines from
 metric prefixes, an oMLX `/api/status` payload or the title of a branded oMLX
 admin page — such as "Login - oMLX Admin" — not from the port number. An oMLX
 with an API key configured still answers its admin pages, so it is discovered
-through the branded login title and written without `api_key_file`; monitoring
-such a keyed endpoint requires `api_key_file`. Auth-only pages, HTTPS-only
+through the branded login title. An interactive `scan --write` then tests its
+`/api/status` and, on 401/403, offers the [guided key setup](#guided-api-key-setup-for-keyed-omlx)
+below; unattended runs write the endpoint without `api_key_file`, and
+monitoring a keyed endpoint requires one. Auth-only pages, HTTPS-only
 servers or responses over the 512 KiB discovery limit may require manual
 config. When nothing responds, scan reports the hosts and ports it probed and
 how to proceed. Empty detection never writes a config. `--json --write` keeps
@@ -140,10 +144,13 @@ a nonzero status.
 `--endpoint NAME=ENGINE:URL` skips host/port discovery and verifies those
 exact URLs instead (http or https, optional reverse-proxy path, no credentials,
 query or fragment). An endpoint that answers but only with authentication is
-reported, not written: scan never sends credentials, so configure it manually
-with `api_key_file`. `LLMTOP_SCAN_ENDPOINTS` holds the same whitespace-separated
-entries for unattended runs — the npm postinstall `scan --write` picks them up,
-so an oMLX on a Mac at a custom host or port is found at install time:
+reported, not written: scan never sends credentials on its own. An interactive
+`scan --write` offers the [guided key setup](#guided-api-key-setup-for-keyed-omlx)
+below for an oMLX endpoint whose every identifying path answers 401/403;
+otherwise configure it manually with `api_key_file`. `LLMTOP_SCAN_ENDPOINTS`
+holds the same whitespace-separated entries for unattended runs — the npm
+postinstall `scan --write` picks them up, so an oMLX on a Mac at a custom host
+or port is found at install time:
 
 ```sh
 LLMTOP_SCAN_ENDPOINTS="mac=omlx:http://mac-mini.local:8000 office=vllm:https://gpu.internal/v1" \
@@ -158,6 +165,29 @@ engine (that endpoint fails, naming both) or every response requires
 authentication. Strict fingerprinting applies only to discovery, which claims
 an engine only from an unambiguous metric prefix, oMLX status JSON or the
 branded admin page.
+
+### Guided API-key setup for keyed oMLX
+
+`scan --write` on an interactive terminal (stdin and stdout both terminals, no
+`--json`) tests a discovered oMLX endpoint with `GET /api/status` and, when it
+answers 401/403, asks for the API key instead of only printing a hint. The key
+is entered with hidden (non-echoed) input, verified against the endpoint, and
+stored in a `0600` file next to `config.toml` — the written config then
+references it as `api_key_file = "./<endpoint-name>.key"`. The key itself is
+never echoed, logged, or written into the TOML; only its path is. A wrong key
+re-prompts, up to three attempts. Declining (empty Enter, Esc or Ctrl-C) is
+safe: scan falls back to writing the endpoint without a key and warns how to
+configure it manually. An existing key file is only replaced after an explicit
+`y` confirmation, and symlinks are never written through. The same flow serves
+an explicit `--endpoint` oMLX whose every identifying path answers 401/403.
+
+The prompt never fires without a terminal: `--json`, CI and the npm
+postinstall `scan --write` (stdio ignored) run exactly as before, make no
+extra requests, and never hang. As everywhere else in llmtop, the key travels
+only as Bearer authorization and only over loopback HTTP or HTTPS — a
+non-loopback HTTP endpoint is not prompted and keeps the manual configuration.
+Manual `api_key_file` setup remains available at any time, and scan never
+auto-sends credentials or reads another app's settings.
 
 ## Configuration and CLI reference
 
@@ -191,11 +221,12 @@ api_key_file = "./omlx.key"  # Optional standalone file; relative to this TOML.
 | `--api-key-file PATH` | Top-level key file for configured collectors, or for one explicit engine if no collectors are configured. For multiple engines or mixed setups, prefer endpoint-specific `api_key_file` paths. |
 | `--init` | Print [the example TOML](example.toml). |
 | `--help`, `--version` | Print command help or the installed version. `scan --help` and `collect --help` list subcommand options. |
-| `scan [--host HOST] [--port PORT] [--endpoint NAME=ENGINE:URL] [--json] [--write [--force]]` | Detect engines and optionally write endpoint config. `--endpoint` verifies exact URLs instead of discovery; `LLMTOP_SCAN_ENDPOINTS` supplies the same entries. |
+| `scan [--host HOST] [--port PORT] [--endpoint NAME=ENGINE:URL] [--json] [--write [--force]]` | Detect engines and optionally write endpoint config. `--endpoint` verifies exact URLs instead of discovery; `LLMTOP_SCAN_ENDPOINTS` supplies the same entries. An interactive `--write` offers the [guided key setup](#guided-api-key-setup-for-keyed-omlx) for keyed oMLX endpoints. |
 | `collect [-c PATH] [--api-key-file PATH]` | Run the opt-in request history recorder in the foreground. Stop with Ctrl+C. Uses the saved config when `-c` is omitted. |
 
 Keep key files outside version control and readable only by your user (`chmod
-600`). `api_key_file` never stores the key itself in TOML. Engine keys go only
+600`). `api_key_file` never stores the key itself in TOML. The guided scan
+setup below creates key files as `0600` automatically. Engine keys go only
 to the named endpoint as Bearer authorization. Direct HTTP with credentials is
 allowed only on loopback; use HTTPS with a trusted certificate otherwise. To
 monitor oMLX protected by an API key, set `api_key_file` as above, or supply
@@ -376,7 +407,9 @@ trusted networks. Authentication during discovery is never attempted.
   `LLMTOP_SCAN_ENDPOINTS`). Plain stock Ollama can have `/api/ps` without
   `/metrics`. TLS-only or authenticated discovery may require manual config.
 - **Unavailable or HTTP 401/403:** check the base URL, exporter and permissions.
-  For oMLX, a server key may be required; use a key file, not URL parameters.
+  For oMLX, a server key may be required; an interactive `llmtop scan --write`
+  sets it up (see [Guided API-key setup](#guided-api-key-setup-for-keyed-omlx)),
+  or use a key file, not URL parameters.
 - **Flat/blank graph:** wait for two samples and active traffic. Missing/reset
   counters show `—`; an idle measured zero is not the same as missing data.
 - **No request history or app shown:** configure a collector that emits

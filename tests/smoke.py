@@ -5,6 +5,8 @@ import http.server
 import json
 import os
 import pathlib
+import pty
+import select
 import shlex
 import socket
 import stat
@@ -20,7 +22,8 @@ KEY = 'local-test-credential'
 
 
 @contextlib.contextmanager
-def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False, keyed=False):
+def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False,
+           keyed=False, keyed_ok=False, keyed_admin_auth=False):
     seen = []
     counter = 0
 
@@ -45,11 +48,24 @@ def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=F
             text = 'application/json'
             if engine == 'omlx' and keyed:
                 # Keyed oMLX 0.8.5: status APIs demand auth, /metrics 404s, and
-                # the admin paths serve the branded login page.
+                # the admin paths serve the branded login page. With keyed_ok the
+                # correct Bearer key unlocks status and models — the guided-setup
+                # verification path. With keyed_admin_auth the admin pages also
+                # demand auth, so every identifying path is 401 anonymously.
                 if path in ('/admin', '/admin/', '/admin/login'):
-                    text, body = 'text/html', '<html><title>Login - oMLX Admin</title></html>'
+                    if keyed_admin_auth:
+                        status = 401
+                    else:
+                        text, body = 'text/html', '<html><title>Login - oMLX Admin</title></html>'
                 elif path in ('/api/status', '/admin/api/stats?scope=session', '/v1/models'):
-                    status = 401
+                    if keyed_ok and auth == f'Bearer {KEY}':
+                        if path == '/v1/models':
+                            body = {'data': [{'id': 'omlx-model', 'max_model_len': 8192}]}
+                        else:
+                            body = {'total_requests': counter, 'total_prompt_tokens': prompt,
+                                    'total_completion_tokens': completion}
+                    else:
+                        status = 401
                 else:
                     status = 404
             elif engine == 'omlx' and mixed_auth:
@@ -109,6 +125,70 @@ class CliTest(unittest.TestCase):
     def run_cli(self, *args, check=True):
         return subprocess.run([BINARY, *args], env=self.env, cwd=self.root, text=True,
                               capture_output=True, timeout=12, check=check)
+
+    def run_pty(self, args, steps=(), timeout=30):
+        """Run the binary with stdin/stdout/stderr on one pty. `steps` is a
+        list of (marker, bytes): wait until the marker appears in the output
+        not yet consumed, then write the bytes (None only drains). A short
+        pause lets the program's raw-mode switch settle so nothing typed is
+        echoed by the line discipline. Returns (output, exit_code); a timeout
+        or an early close fails the test — a prompt that never comes, or a
+        hang, can never pass silently."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(BINARY), *args], env=self.env, cwd=self.root,
+                                stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        out = b''
+        searched = 0
+        deadline = time.monotonic() + timeout
+        try:
+            for marker, data in steps:
+                out, searched = self._pty_read_until(master, out, searched, marker, deadline)
+                if data is not None:
+                    time.sleep(.15)
+                    os.write(master, data)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(f'pty run timed out; output so far: {out!r}')
+                ready, _, _ = select.select([master], [], [], min(remaining, .2))
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break  # the child exited and the pty closed
+                if not chunk:
+                    break
+                out += chunk
+            code = proc.wait(timeout=max(1, deadline - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        return out.decode('utf-8', 'replace'), code
+
+    @staticmethod
+    def _pty_read_until(master, out, searched, marker, deadline):
+        needle = marker.encode() if isinstance(marker, str) else marker
+        while True:
+            hit = out.find(needle, searched)
+            if hit >= 0:
+                return out, hit + len(needle)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f'output never contained {marker!r}: {out!r}')
+            ready, _, _ = select.select([master], [], [], min(remaining, .2))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                chunk = b''
+            if not chunk:
+                raise AssertionError(f'pty closed before {marker!r}: {out!r}')
+            out += chunk
 
     def test_explicit_engines_and_per_endpoint_credentials(self):
         with contextlib.ExitStack() as stack:
@@ -189,6 +269,165 @@ class CliTest(unittest.TestCase):
             self.assertIn(f'name = "omlx-{port}"', saved)
             self.assertIn(f'url = "http://127.0.0.1:{port}"', saved)
             self.assertNotIn('api_key_file', saved)
+            self.assertTrue(all(auth is None for _, auth in seen))
+
+    def test_scan_guided_key_setup_stores_a_private_key_under_pty(self):
+        # Interactive scan --write on a keyed oMLX: the auth test fires, the
+        # hidden entry verifies the key, and the config references a 0600 key
+        # file next to config.toml. The key never appears in the output.
+        with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+            output, code = self.run_pty(
+                ['scan', '--port', str(port), '--write'],
+                [('API key:', KEY.encode() + b'\r')])
+            self.assertEqual(code, 0)
+            self.assertIn('model: omlx-model', output)
+            key_file = self.root / 'config/llmtop' / f'omlx-{port}.key'
+            self.assertEqual(key_file.read_text(), KEY)
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn(f'api_key_file = "./omlx-{port}.key"', saved)
+            self.assertNotIn(KEY, output)
+            # The key travelled as Bearer authorization, only to verify.
+            self.assertTrue(any(auth == f'Bearer {KEY}' for _, auth in seen))
+
+    def test_scan_guided_key_setup_reprompts_on_a_wrong_key(self):
+        with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+            output, code = self.run_pty(
+                ['scan', '--port', str(port), '--write'],
+                [('API key:', b'wrong-key-1\r'),
+                 ('attempt(s) left', b'wrong-key-2\r'),
+                 ('API key:', KEY.encode() + b'\r')])
+            self.assertEqual(code, 0)
+            self.assertIn('not accepted', output)
+            key_file = self.root / 'config/llmtop' / f'omlx-{port}.key'
+            self.assertEqual(key_file.read_text(), KEY)
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn(f'api_key_file = "./omlx-{port}.key"', saved)
+            self.assertNotIn(KEY, output)
+
+    def test_scan_guided_key_setup_decline_falls_back_safely(self):
+        # Empty Enter and Ctrl-C both decline: the endpoint is written without
+        # a key, no key file exists, a warning explains the manual route, and
+        # the exit status is unchanged. No credential request was made.
+        for decline in (b'\r', b'\x03'):
+            with self.subTest(decline=decline):
+                with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+                    output, code = self.run_pty(
+                        ['scan', '--port', str(port), '--write'],
+                        [('API key:', decline)])
+                    self.assertEqual(code, 0)
+                    saved = (self.root / 'config/llmtop/config.toml').read_text()
+                    self.assertIn(f'name = "omlx-{port}"', saved)
+                    self.assertNotIn('api_key_file', saved)
+                    self.assertFalse((self.root / 'config/llmtop' / f'omlx-{port}.key').exists())
+                    self.assertIn('API key not stored', output)
+                    self.assertIn('set api_key_file manually', output)
+                    self.assertTrue(all(auth is None for _, auth in seen))
+                    (self.root / 'config/llmtop/config.toml').unlink()
+
+    def test_scan_guided_key_setup_overwrite_confirmation(self):
+        with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+            key_dir = self.root / 'config' / 'llmtop'
+            key_dir.mkdir(parents=True)
+            key_file = key_dir / f'omlx-{port}.key'
+            key_file.write_text('old-key-material')
+            key_file.chmod(0o644)
+            # 'n' keeps the original file and falls back to today's write.
+            output, code = self.run_pty(
+                ['scan', '--port', str(port), '--write'],
+                [('API key:', KEY.encode() + b'\r'),
+                 ('overwrite it?', b'n\r')])
+            self.assertEqual(code, 0)
+            self.assertEqual(key_file.read_text(), 'old-key-material')
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o644)
+            self.assertIn('API key not stored', output)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertNotIn('api_key_file', saved)
+            self.assertNotIn(KEY, output)
+            # 'y' replaces it with a 0600 file and references it.
+            (self.root / 'config/llmtop/config.toml').unlink()
+            output, code = self.run_pty(
+                ['scan', '--port', str(port), '--write'],
+                [('API key:', KEY.encode() + b'\r'),
+                 ('overwrite it?', b'y\r')])
+            self.assertEqual(code, 0)
+            self.assertEqual(key_file.read_text(), KEY)
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn(f'api_key_file = "./omlx-{port}.key"', saved)
+            self.assertNotIn(KEY, output)
+
+    def test_scan_guided_key_setup_refuses_symlinks(self):
+        with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+            key_dir = self.root / 'config' / 'llmtop'
+            key_dir.mkdir(parents=True)
+            target = self.root / 'outside.key'
+            target.write_text('do-not-touch')
+            link = key_dir / f'omlx-{port}.key'
+            link.symlink_to(target)
+            output, code = self.run_pty(
+                ['scan', '--port', str(port), '--write'],
+                [('API key:', KEY.encode() + b'\r')])
+            self.assertEqual(code, 0)
+            self.assertEqual(target.read_text(), 'do-not-touch')
+            self.assertTrue(link.is_symlink())
+            self.assertIn('symlink', output)
+            self.assertIn('API key not stored', output)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertNotIn('api_key_file', saved)
+            self.assertNotIn(KEY, output)
+
+    def test_scan_guided_key_setup_explicit_endpoint(self):
+        # Explicit --endpoint with every identifying path answering 401
+        # anonymously: verify() reports auth-required and the guided setup
+        # takes over; the stored key file is named after the endpoint.
+        with server('omlx', keyed=True, keyed_ok=True, keyed_admin_auth=True) as (port, seen):
+            output, code = self.run_pty(
+                ['scan', '--endpoint', f'mac=omlx:http://127.0.0.1:{port}', '--write'],
+                [('API key:', KEY.encode() + b'\r')])
+            self.assertEqual(code, 0)
+            self.assertIn('model: omlx-model', output)
+            key_file = self.root / 'config/llmtop/mac.key'
+            self.assertEqual(key_file.read_text(), KEY)
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertIn('name = "mac"', saved)
+            self.assertIn('api_key_file = "./mac.key"', saved)
+            self.assertNotIn(KEY, output)
+
+    def test_scan_guided_key_setup_three_wrong_keys_fall_back(self):
+        # A locked endpoint verifies no key: three attempts, then today's
+        # failure report plus the warning, with the exit status unchanged.
+        with server('omlx', locked=True) as (port, seen):
+            output, code = self.run_pty(
+                ['scan', '--endpoint', f'x=omlx:http://127.0.0.1:{port}', '--write'],
+                [('API key:', b'wrong-1\r'),
+                 ('attempt(s) left', b'wrong-2\r'),
+                 ('attempt(s) left', b'wrong-3\r')])
+            self.assertNotEqual(code, 0)
+            self.assertIn('requires authentication', output)
+            self.assertIn('3 attempts', output)
+            self.assertIn('API key not stored', output)
+            self.assertFalse((self.root / 'config/llmtop/config.toml').exists())
+            self.assertFalse((self.root / 'config/llmtop/x.key').exists())
+            # Only the three wrong keys were sent; the real key never is.
+            self.assertFalse(any(auth == f'Bearer {KEY}' for _, auth in seen))
+
+    def test_scan_json_under_pty_never_prompts(self):
+        # --json closes the gate even on a terminal: no prompt, no hang, the
+        # JSON shape is unchanged, and no credential request is made.
+        with server('omlx', keyed=True, keyed_ok=True) as (port, seen):
+            output, code = self.run_pty(['scan', '--port', str(port), '--json', '--write'])
+            self.assertEqual(code, 0)
+            items, _ = json.JSONDecoder().raw_decode(output)
+            self.assertEqual([i['engine'] for i in items], ['omlx'])
+            self.assertEqual(items[0]['name'], f'omlx-{port}')
+            self.assertIsNone(items[0]['model'])
+            self.assertNotIn('API key', output)
+            saved = (self.root / 'config/llmtop/config.toml').read_text()
+            self.assertNotIn('api_key_file', saved)
+            self.assertFalse((self.root / 'config/llmtop' / f'omlx-{port}.key').exists())
             self.assertTrue(all(auth is None for _, auth in seen))
 
     def test_scan_explicit_endpoints_write_given_names_and_urls(self):
