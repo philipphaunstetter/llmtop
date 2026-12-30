@@ -100,7 +100,7 @@ string or a fragment.
 | `vllm` ([vLLM](https://github.com/vllm-project/vllm)) | `/metrics`, `/v1/models` | Running/queued, input/output token counters, KV load, request-size/latency histogram means and the completion counter, when exported. |
 | `sglang` ([SGLang](https://github.com/sgl-project/sglang)) | `/metrics`, `/v1/models` | Running/queued, throughput, KV occupancy/pool, request counters and available histograms. Start SGLang with `--enable-metrics`. |
 | `ollama` ([Ollama](https://github.com/ollama/ollama)) | `/metrics` when available; `/api/ps` | With compatible `ollama_` metrics you get gauges and any published token counters. A stock or older server returning 404 on `/metrics` can list loaded models via `/api/ps`, but cannot supply throughput or queues. Set that endpoint manually. |
-| `omlx` ([oMLX](https://github.com/jundot/omlx)) | `/api/status`, or `/admin/api/stats?scope=session` if status returns 404; `/v1/models` | Active/waiting requests, completed-request token counters and model memory usage. Model memory is **not** a KV percentage. No TTFT or end-to-end latency if not reported by this adapter. |
+| `omlx` ([oMLX](https://github.com/jundot/omlx)) | `/api/status`, or `/admin/api/stats?scope=session` if status returns 404; `/v1/models`; `/admin/api/activity` for live token rates | Active/waiting requests, live input/output tok/s while requests prefill or generate (the admin API needs the main API key; sub keys, old builds and denials fall back to completed-request counters) and model memory usage. Model memory is **not** a KV percentage. No TTFT or end-to-end latency if not reported by this adapter. |
 
 Availability depends on server version, options and exporter. OpenAI API
 compatibility alone does not provide operational metrics. A generic collector
@@ -261,8 +261,11 @@ apply live and are saved separately from endpoint configuration.
   series and detected resets show `—`. Zero means a measured zero. The top bar
   sums available fresh rates across endpoints. SGLang prefers scheduler
   prefill-compute (not cached input) and decode counters, with request-token
-  counters as a fallback. oMLX updates counters when requests complete, so its
-  rates can be bursty even during steady generation.
+  counters as a fallback. oMLX shows live per-request rates from
+  `/admin/api/activity` while requests prefill or generate; this needs the
+  main API key, so sub keys, older builds and denied admin APIs fall back to
+  completion counters — and oMLX updates those counters when requests
+  complete, so counter rates can be bursty even during steady generation.
 - **Request size and latency:** means from available histograms (TTFT = time to
   first token; E2E = end-to-end) or oMLX session counters for mean token counts.
   Reported requests are cumulative engine counters, not counts in the last

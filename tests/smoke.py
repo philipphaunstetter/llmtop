@@ -23,7 +23,7 @@ KEY = 'local-test-credential'
 
 @contextlib.contextmanager
 def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=False, mixed_auth=False,
-           keyed=False, keyed_ok=False, keyed_admin_auth=False):
+           keyed=False, keyed_ok=False, keyed_admin_auth=False, activity=None):
     seen = []
     counter = 0
 
@@ -46,7 +46,27 @@ def server(engine, *, old_omlx=False, no_admin=False, bind='127.0.0.1', locked=F
             status = 200
             body = None
             text = 'application/json'
-            if engine == 'omlx' and keyed:
+            if path == '/admin/api/activity':
+                # Live-activity source for oMLX token rates: 'live' serves
+                # one generating row at 42.5 tok/s, 'idle' serves no active
+                # rows, 'deny' simulates a sub-key rejection (401), and any
+                # other value — including the default — answers 404 like an
+                # older build without the endpoint.
+                if activity == 'live':
+                    body = {'active_models': {
+                        'models': [{'id': 'omlx-model', 'active_requests': 1,
+                                    'generating': [{'request_id': 'r1', 'generated_tokens': 90,
+                                                    'elapsed_seconds': 2.0, 'tokens_per_second': 42.5}],
+                                    'prefilling': []}],
+                        'total_active_requests': 1, 'total_waiting_requests': 0}}
+                elif activity == 'idle':
+                    body = {'active_models': {'models': [],
+                                              'total_active_requests': 0, 'total_waiting_requests': 0}}
+                elif activity == 'deny':
+                    status = 401
+                else:
+                    status = 404
+            elif engine == 'omlx' and keyed:
                 # Keyed oMLX 0.8.5: status APIs demand auth, /metrics 404s, and
                 # the admin paths serve the branded login page. With keyed_ok the
                 # correct Bearer key unlocks status and models — the guided-setup
@@ -239,6 +259,66 @@ class CliTest(unittest.TestCase):
             self.assertIn('ollama-stock-model', result.stdout)
             self.assertIn('models only', result.stdout)
             self.assertIn('output — tok/s', result.stdout)
+
+    def test_omlx_live_activity_shows_live_rates(self):
+        # Live rows drive tok/s on the live source while gauges and models
+        # still come from /api/status and /v1/models; every poll used the
+        # live source, so consecutive samples never fall back to counters.
+        key_file = self.root / 'key.txt'
+        key_file.write_text(KEY)
+        with server('omlx', activity='live') as (port, seen):
+            result = self.run_cli('--endpoint', f'mac=omlx:http://127.0.0.1:{port}',
+                                  '--api-key-file', key_file, '--history', 'off', '--once')
+            self.assertIn('omlx-model', result.stdout)
+            self.assertIn('running 3 | queued 1', result.stdout)
+            self.assertIn('input 0.0 tok/s | output 42.5 tok/s (oMLX live activity)', result.stdout)
+            self.assertEqual(result.stderr, '')
+            self.assertGreaterEqual(sum(p == '/admin/api/activity' for p, _ in seen), 2)
+
+    def test_omlx_live_activity_idle_shows_measured_zero(self):
+        # A successful activity response with no active rows is a measured
+        # 0.0/0.0 on the live source — not a dash and not a stale counter
+        # value (the mock's counters would burst well above zero here).
+        key_file = self.root / 'key.txt'
+        key_file.write_text(KEY)
+        with server('omlx', activity='idle') as (port, seen):
+            result = self.run_cli('--endpoint', f'mac=omlx:http://127.0.0.1:{port}',
+                                  '--api-key-file', key_file, '--history', 'off', '--once')
+            self.assertIn('input 0.0 tok/s | output 0.0 tok/s (oMLX live activity)', result.stdout)
+            self.assertEqual(result.stderr, '')
+            self.assertGreaterEqual(sum(p == '/admin/api/activity' for p, _ in seen), 1)
+
+    def test_omlx_activity_sub_key_denial_falls_back_silently(self):
+        # /api/status accepts the key but the activity endpoint denies it
+        # (sub key): gauges stay, rates fall back to completion counters,
+        # no error text, and the denial is remembered so the activity
+        # endpoint is requested exactly once across all polls.
+        key_file = self.root / 'key.txt'
+        key_file.write_text(KEY)
+        with server('omlx', activity='deny') as (port, seen):
+            result = self.run_cli('--endpoint', f'mac=omlx:http://127.0.0.1:{port}',
+                                  '--api-key-file', key_file, '--history', 'off', '--once')
+            self.assertIn('running 3 | queued 1', result.stdout)
+            self.assertIn('oMLX completed-request counters', result.stdout)
+            self.assertNotIn('unavailable', result.stdout)
+            self.assertNotIn('requires API key', result.stdout + result.stderr)
+            self.assertEqual(result.stderr, '')
+            self.assertEqual(sum(p == '/admin/api/activity' for p, _ in seen), 1)
+            self.assertGreaterEqual(sum(p == '/api/status' for p, _ in seen), 2)
+
+    def test_omlx_old_build_without_activity_endpoint_falls_back_once(self):
+        # An older build 404s the activity path; the sample still succeeds
+        # on the legacy stats source and the 404 is remembered.
+        key_file = self.root / 'key.txt'
+        key_file.write_text(KEY)
+        with server('omlx', old_omlx=True) as (port, seen):
+            result = self.run_cli('--endpoint', f'mac=omlx:http://127.0.0.1:{port}',
+                                  '--api-key-file', key_file, '--history', 'off', '--once')
+            self.assertIn('running 3 | queued 1', result.stdout)
+            self.assertIn('oMLX completed-request counters', result.stdout)
+            self.assertNotIn('unavailable', result.stdout)
+            self.assertEqual(result.stderr, '')
+            self.assertEqual(sum(p == '/admin/api/activity' for p, _ in seen), 1)
 
     def test_scan_omlx_without_admin_page_uses_status_api(self):
         with server('omlx', no_admin=True) as (port, _):
