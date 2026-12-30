@@ -2,6 +2,8 @@
 """Functional CLI checks: isolated XDG paths, local fixtures and no live engines."""
 import codecs
 import contextlib
+import errno
+import faulthandler
 import fcntl
 import http.server
 import json
@@ -10,6 +12,7 @@ import pathlib
 import pty
 import select
 import shlex
+import signal
 import socket
 import stat
 import struct
@@ -23,6 +26,40 @@ import unittest
 
 BINARY = pathlib.Path(sys.argv.pop(1) if len(sys.argv) > 1 else 'target/debug/llmtop').resolve()
 KEY = 'local-test-credential'
+
+# Stream progress even when piped (CI captures stdout/stderr): unittest dots
+# carry no newline and stdout is block-buffered by default, so a single
+# blocked read would otherwise silence the whole suite.
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
+
+# Per-suite watchdog: a healthy suite finishes in seconds (the longest
+# single-test deadline is 60s). If anything ever blocks past 300s, dump every
+# Python stack and exit so CI gets a diagnosable traceback instead of a
+# silent 2h hang. Cancelled at the end of __main__ after unittest runs.
+faulthandler.dump_traceback_later(300, exit=True)
+
+
+def _pty_write(master, data, timeout=2.0):
+    """Write to a pty master without ever blocking: on a full buffer wait for
+    writability up to `timeout` seconds, then fail the test with a clear
+    message. Handles partial writes."""
+    deadline = time.monotonic() + timeout
+    while data:
+        try:
+            written = os.write(master, data)
+        except BlockingIOError:
+            written = 0
+        except OSError as exc:
+            raise AssertionError(
+                f'pty write failed: errno {exc.errno} ({exc.strerror})') from exc
+        if written:
+            data = data[written:]
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('pty write blocked: master stayed unwritable for 2s')
+        select.select([], [master], [], min(remaining, .2))
 
 
 class _Screen:
@@ -249,6 +286,10 @@ class CliTest(unittest.TestCase):
         or an early close fails the test — a prompt that never comes, or a
         hang, can never pass silently."""
         master, slave = pty.openpty()
+        # Non-blocking master: on macOS a pty can report readable with no data
+        # available, and a blocking read there hangs forever (Linux delivers
+        # EOF/EIO in these states). Every read below handles BlockingIOError.
+        os.set_blocking(master, False)
         proc = subprocess.Popen([str(BINARY), *args], env=self.env, cwd=self.root,
                                 stdin=slave, stdout=slave, stderr=slave, close_fds=True)
         os.close(slave)
@@ -260,7 +301,7 @@ class CliTest(unittest.TestCase):
                 out, searched = self._pty_read_until(master, out, searched, marker, deadline)
                 if data is not None:
                     time.sleep(.15)
-                    os.write(master, data)
+                    _pty_write(master, data)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -270,8 +311,13 @@ class CliTest(unittest.TestCase):
                     continue
                 try:
                     chunk = os.read(master, 65536)
-                except OSError:
-                    break  # the child exited and the pty closed
+                except BlockingIOError:
+                    continue  # readable-with-no-data (macOS); deadline still applies
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        break  # the child exited and the pty closed (macOS raises EIO)
+                    raise AssertionError(
+                        f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
                 if not chunk:
                     break
                 out += chunk
@@ -279,7 +325,11 @@ class CliTest(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.kill(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
             os.close(master)
         return out.decode('utf-8', 'replace'), code
 
@@ -298,8 +348,13 @@ class CliTest(unittest.TestCase):
                 continue
             try:
                 chunk = os.read(master, 65536)
-            except OSError:
-                chunk = b''
+            except BlockingIOError:
+                continue  # no data this tick; the deadline still applies
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    raise AssertionError(f'pty closed before {marker!r}: {out!r}') from exc
+                raise AssertionError(
+                    f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
             if not chunk:
                 raise AssertionError(f'pty closed before {marker!r}: {out!r}')
             out += chunk
@@ -738,6 +793,8 @@ class CliTest(unittest.TestCase):
         crossterm finds it and TIOCSWINSZ resize signals reach it. Yield
         (master, proc); resize with TIOCSWINSZ on the master fd."""
         master, slave = pty.openpty()
+        # Non-blocking master; see run_pty for the macOS pty semantics.
+        os.set_blocking(master, False)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 
         def child_setup():
@@ -755,7 +812,11 @@ class CliTest(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.kill(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
             os.close(master)
 
     def _wait_on_screen(self, master, screen, dec, marker, deadline):
@@ -770,8 +831,14 @@ class CliTest(unittest.TestCase):
                 continue
             try:
                 chunk = os.read(master, 65536)
-            except OSError:
-                chunk = b''
+            except BlockingIOError:
+                continue  # no data this tick; the deadline still applies
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    raise AssertionError(
+                        f'pty closed before {marker!r}:\n{screen.text()}') from exc
+                raise AssertionError(
+                    f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
             if not chunk:
                 raise AssertionError(f'pty closed before {marker!r}:\n{screen.text()}')
             screen.feed(dec.decode(chunk))
@@ -789,7 +856,7 @@ class CliTest(unittest.TestCase):
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('enlarge the terminal', text)
             self.assertNotIn('select endpoint', text)
-            os.write(master, b'q')
+            _pty_write(master, b'q')
             code = proc.wait(timeout=5)
         self.assertEqual(code, 0)
 
@@ -813,7 +880,7 @@ class CliTest(unittest.TestCase):
             screen = _Screen(40, 16)
             self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
             self.assertNotIn('model / capacity', screen.text())
-            os.write(master, b'q')
+            _pty_write(master, b'q')
             code = proc.wait(timeout=5)
         self.assertEqual(code, 0)
 
@@ -828,7 +895,7 @@ class CliTest(unittest.TestCase):
             self.assertIn('llmtop --once', text)
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('recent requests', text)
-            os.write(master, b'q')
+            _pty_write(master, b'q')
             code = proc.wait(timeout=5)
         self.assertEqual(code, 0)
 
@@ -842,7 +909,7 @@ class CliTest(unittest.TestCase):
             text = screen.text()
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('select endpoint', text)
-            os.write(master, b'q')
+            _pty_write(master, b'q')
             code = proc.wait(timeout=5)
         self.assertEqual(code, 0)
 
@@ -883,4 +950,7 @@ class CliTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    try:
+        unittest.main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
