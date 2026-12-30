@@ -620,13 +620,20 @@ fn live_models<'de, D>(deserializer: D) -> std::result::Result<Option<Vec<OmlxLi
 where
     D: serde::Deserializer<'de>,
 {
-    let models = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
-    Ok(models.map(|models| {
-        models
-            .into_iter()
-            .map(|model| OmlxLiveModel::from_value(&model))
-            .collect()
-    }))
+    // A bare Value never fails on shape: a non-array "models" (string,
+    // object, number) is treated as missing, so live-activity data can
+    // never break the required status parse. Only genuinely invalid JSON,
+    // which fails the whole response, propagates.
+    let models = serde_json::Value::deserialize(deserializer)?;
+    Ok(match models {
+        serde_json::Value::Array(models) => Some(
+            models
+                .into_iter()
+                .map(|model| OmlxLiveModel::from_value(&model))
+                .collect(),
+        ),
+        _ => None,
+    })
 }
 /// GET /admin/api/activity on current oMLX builds: live per-request rows
 /// under `active_models`. Unknown fields are ignored.
@@ -962,6 +969,52 @@ mod tests {
             omlx_rates(&running, None, None, t0),
             (None, None, "oMLX completed-request counters")
         );
+    }
+    #[test]
+    fn omlx_stats_tolerates_non_array_models() {
+        // F1: a non-array "models" (string, object, number, null) must not
+        // break the required status parse; live rates stay off and the
+        // source remains the completion counters.
+        for models in [r#""busy""#, r#"{"id": "m"}"#, "7", "null"] {
+            let stats: OmlxStats = serde_json::from_str(&format!(
+                r#"{{"total_requests": 2, "total_prompt_tokens": 100, "total_completion_tokens": 50, "active_models": {{"total_active_requests": 1, "models": {models}}}}}"#
+            ))
+            .unwrap();
+            assert!(stats.active_models.models.is_none(), "{models}");
+            assert_eq!(stats.active_models.live_rates(), None, "{models}");
+            assert_eq!(
+                omlx_rates(
+                    &stats,
+                    None,
+                    stats.active_models.live_rates(),
+                    Instant::now()
+                )
+                .2,
+                "oMLX completed-request counters",
+                "{models}"
+            );
+        }
+    }
+    #[test]
+    fn omlx_non_array_models_in_status_falls_back_to_counters() {
+        // F1 end-to-end: /api/status carrying a non-array "models" used to
+        // abort the whole parse ("invalid engine JSON", sample unavailable);
+        // the poll must succeed with completion-counter rates instead.
+        let (port, seen) = canned_server(vec![
+            (
+                "/api/status",
+                200,
+                r#"{"total_requests": 1, "total_prompt_tokens": 10, "total_completion_tokens": 5, "active_requests": 1, "waiting_requests": 0, "active_models": {"models": "busy"}}"#,
+            ),
+            ("/admin/api/activity", 404, "{}"),
+        ]);
+        let mut collector = omlx_collector(port);
+        let first = collector.poll().unwrap();
+        let second = collector.poll().unwrap();
+        assert_eq!(first.running, Some(1.0));
+        assert_eq!(first.token_source, "oMLX completed-request counters");
+        assert_eq!(second.token_source, "oMLX completed-request counters");
+        assert_eq!(count_paths(&seen, "/admin/api/activity"), 1);
     }
     /// Minimal counting HTTP server for adapter tests: canned responses
     /// per request path, every path recorded in arrival order.
