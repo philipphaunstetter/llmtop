@@ -49,6 +49,10 @@ struct Args {
     /// Read collector output and the archive, just the archive, or neither.
     #[arg(long, value_enum, default_value = "combined")]
     history: HistoryMode,
+    /// Dashboard layout: auto follows the terminal size, full and compact
+    /// force a mode. Ignored by --once, scan and collect.
+    #[arg(long, value_enum, default_value = "auto")]
+    layout: LayoutMode,
     /// Print an example configuration and exit.
     #[arg(long)]
     init: bool,
@@ -62,6 +66,17 @@ enum HistoryMode {
     Combined,
     Stored,
     Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
+enum LayoutMode {
+    /// Size-driven: full layout at 100x30 and above, compact below.
+    #[default]
+    Auto,
+    /// Always the full layout (guard message below 64x26).
+    Full,
+    /// Always the compact single-column layout (floor 36x14).
+    Compact,
 }
 
 #[derive(clap::Subcommand)]
@@ -162,6 +177,7 @@ struct App {
     settings: settings::Settings,
     settings_error: bool,
     menu: Option<usize>,
+    layout: LayoutMode,
 }
 impl App {
     fn apply(&mut self, update: Update) {
@@ -369,6 +385,7 @@ fn main() -> Result<()> {
         settings: app_settings,
         settings_error: false,
         menu: None,
+        layout: args.layout,
     };
     if args.once {
         return snapshot(&mut app, rx);
