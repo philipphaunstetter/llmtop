@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Functional CLI checks: isolated XDG paths, local fixtures and no live engines."""
+import codecs
 import contextlib
+import errno
+import faulthandler
+import fcntl
 import http.server
 import json
 import os
@@ -8,17 +12,185 @@ import pathlib
 import pty
 import select
 import shlex
+import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
 
 BINARY = pathlib.Path(sys.argv.pop(1) if len(sys.argv) > 1 else 'target/debug/llmtop').resolve()
 KEY = 'local-test-credential'
+
+# Stream progress even when piped (CI captures stdout/stderr): unittest dots
+# carry no newline and stdout is block-buffered by default, so a single
+# blocked read would otherwise silence the whole suite.
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
+
+# Per-suite watchdog: a healthy suite finishes in seconds (the longest
+# single-test deadline is 60s). If anything ever blocks past 300s, dump every
+# Python stack and exit so CI gets a diagnosable traceback instead of a
+# silent 2h hang. Cancelled at the end of __main__ after unittest runs.
+faulthandler.dump_traceback_later(300, exit=True)
+
+
+def _pty_write(master, data, timeout=2.0):
+    """Write to a pty master without ever blocking: on a full buffer wait for
+    writability up to `timeout` seconds, then fail the test with a clear
+    message. Handles partial writes."""
+    deadline = time.monotonic() + timeout
+    while data:
+        try:
+            written = os.write(master, data)
+        except BlockingIOError:
+            written = 0
+        except OSError as exc:
+            raise AssertionError(
+                f'pty write failed: errno {exc.errno} ({exc.strerror})') from exc
+        if written:
+            data = data[written:]
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('pty write blocked: master stayed unwritable for 2s')
+        select.select([], [master], [], min(remaining, .2))
+
+
+def _drain_pty(master, deadline):
+    """Read and discard master output until the pty closes (child gone) or
+    the deadline passes; returns True when the pty closed. Draining keeps
+    the app's writes flowing so it can process queued input and exit: an
+    undrained pty buffer wedges a redraw-happy app inside write() and it
+    never reads the quit key. Same errno handling as run_pty."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ready, _, _ = select.select([master], [], [], min(remaining, .2))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except BlockingIOError:
+            continue  # readable-with-no-data (macOS); deadline still applies
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                return True  # pty closed: the child exited (macOS raises EIO)
+            raise AssertionError(
+                f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
+        if not chunk:
+            return True  # EOF
+
+
+def _reap(proc, budget=5.0):
+    """Reap `proc` with a bounded poll+sleep loop and return its exit code,
+    or None if it is still alive after `budget` seconds. Never calls
+    proc.wait(timeout=...): CPython 3.15's kqueue wait path raises
+    TimeoutExpired straight out of the loop and never reaches the
+    waitpid(WNOHANG) reaping fallback on macOS, so a wedged or dead child
+    would produce a confusing TimeoutExpired instead of being reaped."""
+    deadline = time.monotonic() + budget
+    while proc.poll() is None:
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(.05)
+    return proc.returncode
+
+
+class _Screen:
+    """Minimal reconstruction of what a pty shows.
+
+    Ratatui paints cells with absolute cursor moves (CSI H) and diffs
+    frames, so words can be split across writes with escapes in between;
+    substring searches on the raw byte stream are unreliable. This parser
+    keeps a character grid: it honours cursor positioning (CSI H/f), cursor
+    movement (CSI A-D), erase (CSI J/K), raw text, CR/LF/BS/TAB, and
+    ignores everything else (SGR colors, alternate screen, cursor
+    visibility, mouse modes). Enough to answer "is this text on screen".
+    """
+
+    def __init__(self, cols, rows):
+        self.cols = max(cols, 1)
+        self.rows = max(rows, 1)
+        self.grid = [[' '] * self.cols for _ in range(self.rows)]
+        self.row = self.col = 0
+
+    def feed(self, text):
+        i, n = 0, len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '\x1b':
+                if i + 1 < n and text[i + 1] == '[':
+                    j = i + 2
+                    while j < n and not (0x40 <= ord(text[j]) <= 0x7E):
+                        j += 1
+                    if j >= n:
+                        break  # incomplete sequence at the chunk end
+                    self._csi(text[i + 2:j], text[j])
+                    i = j + 1
+                elif i + 1 < n:
+                    i += 2  # two-byte escape (e.g. ESC ( B): skip the charset byte)
+                else:
+                    break  # trailing ESC
+                continue
+            if ch == '\r':
+                self.col = 0
+            elif ch == '\n':
+                self.row = min(self.row + 1, self.rows - 1)
+                self.col = 0
+            elif ch == '\b':
+                self.col = max(self.col - 1, 0)
+            elif ch == '\t':
+                self.col = min((self.col // 8 + 1) * 8, self.cols - 1)
+            else:
+                if 0 <= self.row < self.rows and 0 <= self.col < self.cols:
+                    self.grid[self.row][self.col] = ch
+                self.col = min(self.col + 1, self.cols - 1)
+            i += 1
+
+    def _csi(self, params, final):
+        if params.startswith('?') or final not in 'HfABCDJK':
+            return  # private modes, SGR and anything else: ignored
+        nums = [int(p) for p in params.split(';') if p.isdigit()] or [1]
+        if final in 'Hf':
+            self.row = max(0, min((nums[0] if nums else 1) - 1, self.rows - 1))
+            self.col = max(0, min((nums[1] if len(nums) > 1 else 1) - 1, self.cols - 1))
+        elif final == 'A':
+            self.row = max(self.row - nums[0], 0)
+        elif final == 'B':
+            self.row = min(self.row + nums[0], self.rows - 1)
+        elif final == 'C':
+            self.col = min(self.col + nums[0], self.cols - 1)
+        elif final == 'D':
+            self.col = max(self.col - nums[0], 0)
+        elif final == 'J':
+            mode = nums[0]
+            if mode in (2, 3):
+                self.grid = [[' '] * self.cols for _ in range(self.rows)]
+            elif mode == 0:
+                for x in range(self.col, self.cols):
+                    self.grid[self.row][x] = ' '
+                for y in range(self.row + 1, self.rows):
+                    self.grid[y] = [' '] * self.cols
+        elif final == 'K':
+            mode = nums[0]
+            if mode == 0:
+                for x in range(self.col, self.cols):
+                    self.grid[self.row][x] = ' '
+            elif mode == 1:
+                for x in range(0, self.col + 1):
+                    self.grid[self.row][x] = ' '
+            else:
+                self.grid[self.row] = [' '] * self.cols
+
+    def text(self):
+        return '\n'.join(''.join(row) for row in self.grid)
 
 
 @contextlib.contextmanager
@@ -155,6 +327,10 @@ class CliTest(unittest.TestCase):
         or an early close fails the test — a prompt that never comes, or a
         hang, can never pass silently."""
         master, slave = pty.openpty()
+        # Non-blocking master: on macOS a pty can report readable with no data
+        # available, and a blocking read there hangs forever (Linux delivers
+        # EOF/EIO in these states). Every read below handles BlockingIOError.
+        os.set_blocking(master, False)
         proc = subprocess.Popen([str(BINARY), *args], env=self.env, cwd=self.root,
                                 stdin=slave, stdout=slave, stderr=slave, close_fds=True)
         os.close(slave)
@@ -166,7 +342,7 @@ class CliTest(unittest.TestCase):
                 out, searched = self._pty_read_until(master, out, searched, marker, deadline)
                 if data is not None:
                     time.sleep(.15)
-                    os.write(master, data)
+                    _pty_write(master, data)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -176,8 +352,13 @@ class CliTest(unittest.TestCase):
                     continue
                 try:
                     chunk = os.read(master, 65536)
-                except OSError:
-                    break  # the child exited and the pty closed
+                except BlockingIOError:
+                    continue  # readable-with-no-data (macOS); deadline still applies
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        break  # the child exited and the pty closed (macOS raises EIO)
+                    raise AssertionError(
+                        f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
                 if not chunk:
                     break
                 out += chunk
@@ -185,7 +366,11 @@ class CliTest(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.kill(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
             os.close(master)
         return out.decode('utf-8', 'replace'), code
 
@@ -204,8 +389,13 @@ class CliTest(unittest.TestCase):
                 continue
             try:
                 chunk = os.read(master, 65536)
-            except OSError:
-                chunk = b''
+            except BlockingIOError:
+                continue  # no data this tick; the deadline still applies
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    raise AssertionError(f'pty closed before {marker!r}: {out!r}') from exc
+                raise AssertionError(
+                    f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
             if not chunk:
                 raise AssertionError(f'pty closed before {marker!r}: {out!r}')
             out += chunk
@@ -620,6 +810,184 @@ class CliTest(unittest.TestCase):
             self.assertIn('2 of 5 paths required authentication', result.stderr)
             self.assertTrue(all(auth is None for _, auth in seen))
 
+    def _layout_config(self):
+        """Config with one dead endpoint plus a collector bound to it: the
+        dashboard has a backend to summarize and history rows to render in
+        any layout."""
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            dead = s.getsockname()[1]
+        rows = self.root / 'rows.ndjson'
+        rows.write_text(json.dumps({'time': '2026-01-02T12:34:56Z', 'model': 'm1', 'route': 'openai/x',
+                                    'input': 512, 'output': 128, 'duration_ms': 1234,
+                                    'status': 'success'}) + '\n')
+        conf = self.root / 'layout.toml'
+        conf.write_text(f'[[endpoints]]\nname="t"\nengine="sglang"\nurl="http://127.0.0.1:{dead}"\n\n'
+                        f'[[gateways]]\nname="fixture"\nengine="other"\nendpoint="t"\n'
+                        f'command="cat {shlex.quote(str(rows))}"\npoll_interval_secs=1\n')
+        return conf
+
+    @contextlib.contextmanager
+    def _resizable_pty(self, args, cols, rows):
+        """Run the binary on a pty with a settable window size. The child
+        gets its own session and makes the pty its controlling terminal so
+        crossterm finds it and TIOCSWINSZ resize signals reach it. Yield
+        (master, proc); resize with TIOCSWINSZ on the master fd."""
+        master, slave = pty.openpty()
+        # Non-blocking master; see run_pty for the macOS pty semantics.
+        os.set_blocking(master, False)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+
+        def child_setup():
+            os.setsid()
+            fd = os.open(os.ttyname(slave), os.O_RDWR)
+            fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+            os.close(fd)
+
+        proc = subprocess.Popen([str(BINARY), *args], env=self.env, cwd=self.root,
+                                stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+                                preexec_fn=child_setup)
+        os.close(slave)
+        try:
+            yield master, proc
+        finally:
+            if proc.poll() is None:
+                # Bounded reap (poll loop, never proc.wait(timeout=...)) with
+                # SIGTERM -> SIGKILL escalation, so a failing assertion in the
+                # test body can never be masked by a secondary TimeoutExpired.
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGTERM)
+                if _reap(proc, budget=3) is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signal.SIGKILL)
+                    _reap(proc, budget=5)
+            os.close(master)
+
+    def _quit_pty(self, master, proc, deadline):
+        """Quit protocol for the resizable-pty tests, mirroring run_pty's
+        proven exit: write 'q', then DRAIN the master so the app's periodic
+        redraws never wedge it on a full pty buffer (the macOS CI failure:
+        undrained output blocked write(), the queued 'q' was never read and
+        the app never exited), then reap with a bounded poll loop — never
+        proc.wait(timeout=...). Escalates SIGTERM -> SIGKILL, each with a
+        bounded drain+reap, and fails loudly with diagnostics if the child
+        survives. Does NOT close the master — the context manager owns it.
+        Never leaves a running child silently."""
+        started = time.monotonic()
+        _pty_write(master, b'q')
+        closed = _drain_pty(master, min(deadline, time.monotonic() + 10))
+        if closed:
+            code = _reap(proc, budget=5)
+            if code is not None:
+                return code
+        # The app is still alive (or the pty stayed open): escalate.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGTERM)
+        _drain_pty(master, min(deadline, time.monotonic() + 3))
+        code = _reap(proc, budget=3)
+        if code is not None:
+            return code
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGKILL)
+        _drain_pty(master, time.monotonic() + 3)
+        code = _reap(proc, budget=5)
+        if code is None:
+            raise AssertionError(
+                f'pty child survived SIGKILL after {time.monotonic() - started:.1f}s '
+                f'(pid {proc.pid}): the drain kept the app\'s writes flowing, so '
+                f'this is not a full-buffer wedge')
+        return code
+
+    def _wait_on_screen(self, master, screen, dec, marker, deadline):
+        """Read the pty until `marker` shows up on the reconstructed screen.
+        Fails on timeout or pty close, so a missing prompt can never pass."""
+        while marker not in screen.text():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f'screen never contained {marker!r}:\n{screen.text()}')
+            ready, _, _ = select.select([master], [], [], min(remaining, .2))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except BlockingIOError:
+                continue  # no data this tick; the deadline still applies
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    raise AssertionError(
+                        f'pty closed before {marker!r}:\n{screen.text()}') from exc
+                raise AssertionError(
+                    f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
+            if not chunk:
+                raise AssertionError(f'pty closed before {marker!r}:\n{screen.text()}')
+            screen.feed(dec.decode(chunk))
+
+    def test_compact_layout_at_40x16_and_no_guard_message(self):
+        # Auto layout at 40x16: compact markers, no guard message (the old
+        # 64x26 guard must not appear in auto mode at this size).
+        conf = self._layout_config()
+        deadline = time.monotonic() + 30
+        with self._resizable_pty(['--config', conf], 40, 16) as (master, proc):
+            dec = codecs.getincrementaldecoder('utf-8')()
+            screen = _Screen(40, 16)
+            self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
+            text = screen.text()
+            self.assertNotIn('model / capacity', text)
+            self.assertNotIn('enlarge the terminal', text)
+            self.assertNotIn('select endpoint', text)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
+        self.assertEqual(code, 0)
+
+    def test_layout_follows_live_pty_resize(self):
+        # Compact at 40x16, full at 120x40 after a live TIOCSWINSZ resize,
+        # compact again when shrunk back. Each phase gets a fresh screen so
+        # stale cells from the previous size cannot mask a wrong layout.
+        conf = self._layout_config()
+        deadline = time.monotonic() + 60
+        with self._resizable_pty(['--config', conf], 40, 16) as (master, proc):
+            dec = codecs.getincrementaldecoder('utf-8')()
+            screen = _Screen(40, 16)
+            self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
+            self.assertNotIn('model / capacity', screen.text())
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+            screen = _Screen(120, 40)
+            self._wait_on_screen(master, screen, dec, 'model / capacity', deadline)
+            self._wait_on_screen(master, screen, dec, 'caller IP', deadline)
+            self.assertNotIn('recent requests', screen.text())
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 16, 40, 0, 0))
+            screen = _Screen(40, 16)
+            self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
+            self.assertNotIn('model / capacity', screen.text())
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
+        self.assertEqual(code, 0)
+
+    def test_forced_full_at_40x16_shows_the_guard_message(self):
+        conf = self._layout_config()
+        deadline = time.monotonic() + 30
+        with self._resizable_pty(['--config', conf, '--layout', 'full'], 40, 16) as (master, proc):
+            dec = codecs.getincrementaldecoder('utf-8')()
+            screen = _Screen(40, 16)
+            self._wait_on_screen(master, screen, dec, 'enlarge the terminal', deadline)
+            text = screen.text()
+            self.assertIn('llmtop --once', text)
+            self.assertNotIn('model / capacity', text)
+            self.assertNotIn('recent requests', text)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
+        self.assertEqual(code, 0)
+
+    def test_forced_compact_at_120x40_stays_compact(self):
+        conf = self._layout_config()
+        deadline = time.monotonic() + 30
+        with self._resizable_pty(['--config', conf, '--layout', 'compact'], 120, 40) as (master, proc):
+            dec = codecs.getincrementaldecoder('utf-8')()
+            screen = _Screen(120, 40)
+            self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
+            text = screen.text()
+            self.assertNotIn('model / capacity', text)
+            self.assertNotIn('select endpoint', text)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
+        self.assertEqual(code, 0)
+
     def test_collector_persistence_and_restart(self):
         rows = self.root / 'rows.ndjson'
         rows.write_text(json.dumps({'time': '2026-01-02T03:04:05Z', 'model': 'fixture-model', 'app': 'fixture-app',
@@ -657,4 +1025,7 @@ class CliTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    try:
+        unittest.main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()

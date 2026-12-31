@@ -1,5 +1,5 @@
 use crate::{
-    App, Backend, GraphPoint,
+    App, Backend, GraphPoint, LayoutMode,
     engine::Sample,
     gateway::Request,
     settings::{GraphSymbol, Theme},
@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Row, Table},
+    widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Row, Table, Wrap},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,46 @@ pub fn duration(ms: Option<u64>) -> String {
         Some(ms) if ms < 1000 => format!("{ms}ms"),
         Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
         None => "—".into(),
+    }
+}
+/// Char-boundary-safe truncation for compact cells: control characters are
+/// stripped via `safe()` and "…" is appended only when the text does not fit.
+pub fn truncate(s: &str, max_chars: usize) -> String {
+    let s = safe(s);
+    if s.chars().count() <= max_chars {
+        s
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+/// Char-boundary-safe hard clip without an ellipsis, for cells the compact
+/// table would clip anyway (the duration column).
+fn clip(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+/// Compact token count: `None` -> "—", below 1000 -> digits, then k/M with
+/// one decimal below 10k/10M and integers above. Values are floored at the
+/// band edges (not rounded up) so every result stays at most 4 characters
+/// and "999k/999k" fits the 9-column compact token cell.
+pub fn short_count(n: Option<u64>) -> String {
+    let Some(n) = n else {
+        return "—".into();
+    };
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let (divisor, suffix) = if n < 1_000_000 {
+        (1_000_f64, 'k')
+    } else {
+        (1_000_000_f64, 'M')
+    };
+    let scaled = n as f64 / divisor;
+    if scaled < 10.0 {
+        format!("{:.1}{}", (scaled * 10.0).floor() / 10.0, suffix)
+    } else {
+        format!("{}{}", scaled.floor() as u64, suffix)
     }
 }
 pub fn models(s: &Sample) -> String {
@@ -181,14 +221,80 @@ fn clock() -> String {
     )
 }
 
-pub fn draw(frame: &mut Frame, app: &App) {
-    if frame.area().height < 26 || frame.area().width < 64 {
-        frame.render_widget(
-            Paragraph::new("llmtop • enlarge the terminal (q quits)"),
-            frame.area(),
-        );
-        return;
+/// What `resolve_layout` decided for one frame: the two real layouts plus
+/// the two too-small fallbacks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResolvedLayout {
+    Full,
+    Compact,
+    GuardFull,
+    TooSmallCompact,
+}
+
+/// Pure per-frame layout decision (LL-105-v1): auto switches to the full
+/// layout at 100x30 and above, forced full keeps the 64x26 guard, forced
+/// compact has a 36x14 floor. Auto below the compact floor resolves to
+/// Compact; the compact draw path renders the too-small message there.
+pub fn resolve_layout(mode: LayoutMode, area: Rect) -> ResolvedLayout {
+    match mode {
+        LayoutMode::Auto => {
+            if area.width >= 100 && area.height >= 30 {
+                ResolvedLayout::Full
+            } else {
+                ResolvedLayout::Compact
+            }
+        }
+        LayoutMode::Full => {
+            if area.width < 64 || area.height < 26 {
+                ResolvedLayout::GuardFull
+            } else {
+                ResolvedLayout::Full
+            }
+        }
+        LayoutMode::Compact => {
+            if area.width < 36 || area.height < 14 {
+                ResolvedLayout::TooSmallCompact
+            } else {
+                ResolvedLayout::Compact
+            }
+        }
     }
+}
+
+const FULL_GUARD: [&str; 2] = [
+    "llmtop • enlarge the terminal (q quits)",
+    "plain text: llmtop --once",
+];
+const COMPACT_TOO_SMALL: [&str; 2] = [
+    "llmtop • terminal too small (need 36x14, q quits)",
+    "plain text: llmtop --once",
+];
+
+fn too_small(frame: &mut Frame, lines: [&'static str; 2]) {
+    frame.render_widget(
+        Paragraph::new(lines.map(Line::from).to_vec()).wrap(Wrap { trim: true }),
+        frame.area(),
+    );
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    match resolve_layout(app.layout, frame.area()) {
+        ResolvedLayout::GuardFull => too_small(frame, FULL_GUARD),
+        ResolvedLayout::TooSmallCompact => too_small(frame, COMPACT_TOO_SMALL),
+        ResolvedLayout::Full => draw_full(frame, app),
+        ResolvedLayout::Compact => {
+            // Auto resolves here even below the compact floor; the floor
+            // renders the same wrapped message as forced compact.
+            if frame.area().width < 36 || frame.area().height < 14 {
+                too_small(frame, COMPACT_TOO_SMALL)
+            } else {
+                draw_compact(frame, app)
+            }
+        }
+    }
+}
+
+fn draw_full(frame: &mut Frame, app: &App) {
     let p = app.settings.theme.palette();
     let area = frame.area();
     let outer = block("llmtop", &p, app.settings.rounded);
@@ -240,6 +346,268 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.menu.is_some() {
         menu_overlay(frame, area, app, &p);
     }
+}
+
+/// Compact single-column layout (LL-105-v1): no outer frame, full-width
+/// rows — top bar, selected-endpoint summary, model/capacity, one bordered
+/// output graph, request history and footer.
+fn draw_compact(frame: &mut Frame, app: &App) {
+    let p = app.settings.theme.palette();
+    let area = frame.area();
+    let [top, summary, model, graph_area, history, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Length(5),
+        Constraint::Min(2),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    compact_top_bar(frame, top, app, &p);
+    compact_summary(frame, summary, app, &p);
+    compact_model_capacity(frame, model, app, &p);
+    let backend = &app.backends[app.selected];
+    graph(
+        frame,
+        graph_area,
+        backend,
+        " output tok/s ",
+        p.output,
+        app,
+        |s| s.output_tps,
+    );
+    compact_history(frame, history, app, backend.current(), &p);
+    compact_footer(frame, footer, &p, app.settings_error);
+    if app.menu.is_some() {
+        menu_overlay(frame, area, app, &p);
+    }
+}
+
+fn compact_top_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let clock_w = area.width.min(8);
+    let left_w = area.width.saturating_sub(clock_w);
+    let backend = &app.backends[app.selected];
+    let label = format!(
+        " {}/{} {}",
+        app.selected + 1,
+        app.backends.len(),
+        backend.name
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " llmtop ",
+                Style::new().fg(p.title).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(truncate(&label, left_w.saturating_sub(8) as usize)),
+        ])),
+        Rect::new(area.x, area.y, left_w, 1),
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(clock(), Style::new().fg(p.header)))),
+        Rect::new(area.right().saturating_sub(clock_w), area.y, clock_w, 1),
+    );
+}
+
+fn compact_summary(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let backend = &app.backends[app.selected];
+    let current = backend.current();
+    // Error text never appears here: only the one-word status.
+    let status = if current.is_some() {
+        "live"
+    } else if backend.history_only {
+        "history"
+    } else if backend.status.is_none() {
+        "polling"
+    } else {
+        "unavailable"
+    };
+    let engine = safe(&backend.engine.to_string());
+    // The name shrinks first so engine and status stay visible at 36-40 columns.
+    let reserved = 1 + 3 + engine.chars().count() + 3 + status.chars().count();
+    let name_w = area.width.saturating_sub(reserved as u16) as usize;
+    let queued_warn = current.is_some_and(|s| s.queued.is_some_and(|q| q > 0.0));
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::raw(" "),
+                Span::raw(truncate(&backend.name, name_w)),
+                Span::styled(format!(" · {engine} · {status}"), Style::new().fg(p.dim)),
+            ]),
+            Line::from(vec![
+                Span::styled(" run ", Style::new().fg(p.dim)),
+                Span::raw(current.map_or_else(|| "—".into(), |s| rounded(s.running))),
+                Span::styled("  queue ", Style::new().fg(p.dim)),
+                Span::styled(
+                    current.map_or_else(|| "—".into(), |s| rounded(s.queued)),
+                    if queued_warn {
+                        Style::new().fg(p.warn)
+                    } else {
+                        Style::new()
+                    },
+                ),
+                Span::styled("  load ", Style::new().fg(p.dim)),
+                Span::styled(
+                    percent(current.and_then(capacity_ratio)),
+                    Style::new().fg(gauge_color(p, current.and_then(capacity_ratio))),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" in ", Style::new().fg(p.dim)),
+                Span::styled(
+                    num(current.and_then(|s| s.input_tps)),
+                    Style::new().fg(p.input),
+                ),
+                Span::styled(" tok/s", Style::new().fg(p.dim)),
+                Span::styled("  out ", Style::new().fg(p.dim)),
+                Span::styled(
+                    num(current.and_then(|s| s.output_tps)),
+                    Style::new().fg(p.output),
+                ),
+                Span::styled(" tok/s", Style::new().fg(p.dim)),
+            ]),
+        ]),
+        area,
+    );
+}
+
+fn compact_model_capacity(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let backend = &app.backends[app.selected];
+    let w = area.width as usize;
+    let [models_line, gauge_line] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let Some(s) = backend.current() else {
+        // Same status text the full kv panel shows, truncated to the frame.
+        let status = match &backend.status {
+            Some(Err(e)) => safe(e),
+            Some(Ok(_)) => "sample is stale".into(),
+            None if backend.history_only => "request history only".into(),
+            None => "waiting for first scrape".into(),
+        };
+        return frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&status, w),
+                Style::new().fg(p.dim),
+            ))),
+            models_line,
+        );
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" model: ", Style::new().fg(p.dim)),
+            Span::raw(truncate(&models(s), w.saturating_sub(8))),
+        ])),
+        models_line,
+    );
+    match capacity_ratio(s) {
+        Some(ratio) => {
+            let label = format!(" {} ", capacity(s));
+            frame.render_widget(
+                Gauge::default()
+                    .ratio(ratio.clamp(0.0, 1.0))
+                    .gauge_style(Style::new().fg(gauge_color(p, Some(ratio))).bg(p.dim))
+                    .style(Style::new().fg(Color::Black).add_modifier(Modifier::BOLD))
+                    .label(label),
+                gauge_line,
+            );
+        }
+        None => frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&format!(" {}", capacity(s)), w),
+                Style::new().fg(p.dim),
+            ))),
+            gauge_line,
+        ),
+    }
+}
+
+fn compact_history(frame: &mut Frame, area: Rect, app: &App, sample: Option<&Sample>, p: &Palette) {
+    if !app.requests.is_configured() {
+        return compact_history_message(frame, area, "Request history off or unavailable.", p);
+    }
+    let backend = &app.backends[app.selected];
+    let models = sample.map_or(&[][..], |s| s.models.as_slice());
+    let mut rows = app.requests.matching(&backend.name, models).peekable();
+    if rows.peek().is_none() {
+        let text = if let Some((_, e)) = app.requests.messages().next() {
+            if app.requests.pending() && e == "no sample" {
+                " Reading request sources…".to_owned()
+            } else {
+                format!(" {}", safe(e))
+            }
+        } else {
+            " No matching completions. Set up a collector for request history.".to_owned()
+        };
+        return compact_history_message(frame, area, &text, p);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(" recent requests").style(Style::new().fg(p.dim))),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    let rows_area = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    // Fill(1) width once the fixed columns and the four spacing cells are removed.
+    let fill_w = rows_area.width.saturating_sub(8 + 9 + 6 + 4 + 4) as usize;
+    let rows = rows.take(rows_area.height as usize).map(|r| {
+        let status = match r.status.as_deref() {
+            None => Line::from("—").style(Style::new().fg(p.dim)),
+            Some("success") => Line::from("ok").style(Style::new().fg(p.good)),
+            Some(s) if !s.is_empty() => Line::from("err").style(Style::new().fg(p.bad)),
+            Some(_) => Line::from("—").style(Style::new().fg(p.dim)),
+        };
+        Row::new([
+            Line::from(r.time.get(11..19).unwrap_or("—")),
+            Line::from(truncate(
+                r.route.as_deref().unwrap_or(r.model.as_str()),
+                fill_w,
+            )),
+            Line::from(format!(
+                "{}/{}",
+                short_count(r.input),
+                short_count(r.output)
+            )),
+            Line::from(clip(&duration(r.duration_ms), 6)),
+            status,
+        ])
+    });
+    frame.render_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Length(8),
+                Constraint::Fill(1),
+                Constraint::Length(9),
+                Constraint::Length(6),
+                Constraint::Length(4),
+            ],
+        )
+        .column_spacing(1),
+        rows_area,
+    );
+}
+
+fn compact_history_message(frame: &mut Frame, area: Rect, text: &str, p: &Palette) {
+    frame.render_widget(
+        Paragraph::new(truncate(text, area.width as usize)).style(Style::new().fg(p.dim)),
+        area,
+    );
+}
+
+fn compact_footer(frame: &mut Frame, area: Rect, p: &Palette, settings_error: bool) {
+    let key =
+        |s: &'static str| Span::styled(s, Style::new().fg(p.title).add_modifier(Modifier::BOLD));
+    let hint = |s: &'static str| Span::styled(s, Style::new().fg(p.dim));
+    let mut spans = vec![key(" m "), hint("options  "), key("↑/↓"), hint("  q quit")];
+    if settings_error {
+        spans.push(hint("  !save failed"));
+    }
+    // The area clips the save-failed suffix at the 36-column floor; the
+    // footer never overflows the frame.
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn top_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
@@ -668,14 +1036,26 @@ fn footer_bar(frame: &mut Frame, area: Rect, p: &Palette, settings_error: bool) 
     );
 }
 
-fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let w = area.width.clamp(46, 84);
-    let h = area.height.clamp(10, 18);
-    let rect = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
+/// Overlay rect per LL-105-v1: at most 84x18, centered, never larger than
+/// the frame (the old `clamp(46, 84)` underflowed below 46 columns).
+/// `None` when the frame has no room at all.
+fn overlay_rect(area: Rect) -> Option<Rect> {
+    let w = area.width.min(84);
+    let h = area.height.min(18);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
+    })
+}
+
+fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let Some(rect) = overlay_rect(area) else {
+        return;
     };
     frame.render_widget(Clear, rect);
     let overlay = block("options", p, app.settings.rounded).title_top(
@@ -685,8 +1065,6 @@ fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     );
     let inner = overlay.inner(rect);
     frame.render_widget(overlay, rect);
-    let [list, help] =
-        Layout::horizontal([Constraint::Percentage(52), Constraint::Fill(1)]).areas(inner);
     let selected = app.menu.unwrap_or(0);
     let items = app.settings.items();
     let rows = items.iter().enumerate().map(|(i, (label, value, _))| {
@@ -700,32 +1078,38 @@ fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             row
         }
     });
-    frame.render_widget(
-        Table::new(rows, [Constraint::Fill(1), Constraint::Length(12)]).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::new().fg(p.dim)),
-        ),
-        list,
+    let list = Table::new(rows, [Constraint::Fill(1), Constraint::Length(12)]).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(p.dim)),
     );
-    let (_, _, help_text) = items[selected.min(items.len() - 1)];
-    frame.render_widget(
-        Paragraph::new(help_text)
-            .wrap(ratatui::widgets::Wrap { trim: true })
-            .style(Style::new().fg(p.dim))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::new().fg(p.dim)),
-            ),
-        help,
-    );
+    if rect.width >= 46 {
+        let [list_area, help] =
+            Layout::horizontal([Constraint::Percentage(52), Constraint::Fill(1)]).areas(inner);
+        frame.render_widget(list, list_area);
+        let (_, _, help_text) = items[selected.min(items.len() - 1)];
+        frame.render_widget(
+            Paragraph::new(help_text)
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(Style::new().fg(p.dim))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(p.dim)),
+                ),
+            help,
+        );
+    } else {
+        // Below 46 columns the help pane does not fit: settings list only.
+        frame.render_widget(list, inner);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+    use std::time::Instant;
 
     fn app_with_history() -> App {
         let mut backend = Backend::new("t".into(), crate::gateway::Engine::Sglang);
@@ -744,7 +1128,138 @@ mod tests {
             settings: crate::settings::Settings::default(),
             settings_error: false,
             menu: None,
+            layout: LayoutMode::Auto,
         }
+    }
+
+    fn sample() -> Sample {
+        Sample {
+            models: vec![crate::engine::LoadedModel {
+                id: "m1".into(),
+                max_model_len: None,
+            }],
+            running: Some(2.0),
+            queued: Some(0.0),
+            kv_fraction: Some(0.42),
+            model_memory: None,
+            used_tokens: None,
+            pool_tokens: None,
+            input_tps: Some(12.34),
+            output_tps: Some(45.67),
+            mean_input: None,
+            mean_output: None,
+            mean_ttft: None,
+            mean_e2e: None,
+            completions: None,
+            token_source: "test",
+        }
+    }
+
+    fn backend(
+        name: &str,
+        engine: crate::gateway::Engine,
+        status: Option<Result<Sample, String>>,
+    ) -> Backend {
+        let mut backend = Backend::new(name.into(), engine);
+        backend.status = status;
+        backend.last_update = Some(Instant::now());
+        backend.history.push_back(Some(GraphPoint {
+            running: Some(2.0),
+            queued: Some(0.0),
+            input_tps: Some(12.34),
+            output_tps: Some(45.67),
+        }));
+        backend
+    }
+
+    fn app_with(backends: Vec<Backend>, layout: LayoutMode) -> App {
+        App {
+            backends,
+            selected: 0,
+            requests: crate::requests::History::default(),
+            settings: crate::settings::Settings::default(),
+            settings_error: false,
+            menu: None,
+            layout,
+        }
+    }
+
+    fn request(
+        route: &str,
+        endpoint: &str,
+        input: Option<u64>,
+        output: Option<u64>,
+        duration_ms: Option<u64>,
+        status: Option<&str>,
+    ) -> Request {
+        Request {
+            time: "2026-01-02T12:34:56.000000000Z".into(),
+            model: "m1".into(),
+            app: None,
+            route: Some(route.into()),
+            input,
+            output,
+            duration_ms,
+            status: status.map(str::to_owned),
+            caller: None,
+            endpoint: Some(endpoint.into()),
+        }
+    }
+
+    fn history_with(rows: Vec<Request>) -> crate::requests::History {
+        let mut requests = crate::requests::History::new(1);
+        requests.update(0, Ok(rows));
+        requests
+    }
+
+    /// One backend with a live sample and one history row, the fixture the
+    /// compact-content assertions are written against.
+    fn compact_app() -> App {
+        let mut app = app_with(
+            vec![backend(
+                "t",
+                crate::gateway::Engine::Sglang,
+                Some(Ok(sample())),
+            )],
+            LayoutMode::Auto,
+        );
+        app.requests = history_with(vec![request(
+            "openai/very-long-route-name",
+            "t",
+            Some(512),
+            Some(128),
+            Some(1234),
+            Some("success"),
+        )]);
+        app
+    }
+
+    fn lines_of(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        let area = buf.area();
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn draw_to(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| draw(frame, app)).unwrap();
+        lines_of(&term)
+    }
+
+    fn joined(lines: &[String]) -> String {
+        lines.join("\n")
+    }
+
+    fn rect(width: u16, height: u16) -> Rect {
+        Rect::new(0, 0, width, height)
     }
 
     #[test]
@@ -769,5 +1284,530 @@ mod tests {
         assert!(bars > 5, "chart drew too few bar cells (got {bars})");
         assert_eq!(buf[(3, area.bottom() - 2)].symbol(), "0");
         assert_eq!(buf[(4, area.bottom() - 1)].symbol(), "─");
+    }
+
+    #[test]
+    fn resolve_layout_follows_the_spec_boundaries() {
+        // Auto: full iff at least 100x30.
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(99, 30)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(100, 29)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(100, 30)),
+            ResolvedLayout::Full
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(120, 40)),
+            ResolvedLayout::Full
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(64, 26)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(36, 14)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Auto, rect(20, 6)),
+            ResolvedLayout::Compact
+        );
+        // Forced full: guard below 64x26.
+        assert_eq!(
+            resolve_layout(LayoutMode::Full, rect(63, 26)),
+            ResolvedLayout::GuardFull
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Full, rect(64, 26)),
+            ResolvedLayout::Full
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Full, rect(40, 16)),
+            ResolvedLayout::GuardFull
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Full, rect(120, 40)),
+            ResolvedLayout::Full
+        );
+        // Forced compact: floor 36x14.
+        assert_eq!(
+            resolve_layout(LayoutMode::Compact, rect(35, 14)),
+            ResolvedLayout::TooSmallCompact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Compact, rect(36, 14)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Compact, rect(120, 40)),
+            ResolvedLayout::Compact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Compact, rect(20, 6)),
+            ResolvedLayout::TooSmallCompact
+        );
+        assert_eq!(
+            resolve_layout(LayoutMode::Compact, rect(10, 3)),
+            ResolvedLayout::TooSmallCompact
+        );
+    }
+
+    #[test]
+    fn compact_layout_replaces_full_below_the_breakpoint() {
+        for (w, h) in [(40, 16), (40, 20), (50, 24), (64, 26), (36, 14)] {
+            let text = joined(&draw_to(&compact_app(), w, h));
+            // Compact markers.
+            assert!(text.contains(" llmtop "), "{w}x{h}");
+            assert!(text.contains("1/1 t"), "{w}x{h}");
+            assert!(text.contains("output tok/s "), "{w}x{h}");
+            assert!(text.contains(" recent requests"), "{w}x{h}");
+            assert!(text.contains("options  ↑/↓  q quit"), "{w}x{h}");
+            // No full-layout markers.
+            assert!(!text.contains("endpoints"), "{w}x{h}");
+            assert!(!text.contains("model / capacity"), "{w}x{h}");
+            assert!(!text.contains(" input tok/s "), "{w}x{h}");
+            assert!(!text.contains(" running "), "{w}x{h}");
+            assert!(!text.contains(" queued "), "{w}x{h}");
+            assert!(!text.contains("select endpoint"), "{w}x{h}");
+            assert!(!text.contains("recent completions"), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn compact_handles_missing_samples_and_errors() {
+        // Polling: no status yet.
+        let app = app_with(
+            vec![backend("t", crate::gateway::Engine::Sglang, None)],
+            LayoutMode::Auto,
+        );
+        let lines = draw_to(&app, 40, 16);
+        let text = joined(&lines);
+        assert!(text.contains("polling"));
+        assert!(text.contains("waiting for first scrape"));
+        // Error: one-word summary status, error text only on the model line.
+        let app = app_with(
+            vec![backend(
+                "t",
+                crate::gateway::Engine::Sglang,
+                Some(Err("connection refused".into())),
+            )],
+            LayoutMode::Auto,
+        );
+        let lines = draw_to(&app, 40, 16);
+        assert!(lines[1].contains("· unavailable"), "{}", lines[1]);
+        assert!(joined(&lines).contains("connection refused"));
+        // History-only backend.
+        let mut b = backend("t", crate::gateway::Engine::Other, None);
+        b.history_only = true;
+        let app = app_with(vec![b], LayoutMode::Auto);
+        let lines = draw_to(&app, 40, 16);
+        assert!(lines[1].contains("· history"), "{}", lines[1]);
+        assert!(joined(&lines).contains("request history only"));
+        // A stale sample reports stale like the full kv panel.
+        let mut b = backend("t", crate::gateway::Engine::Sglang, Some(Ok(sample())));
+        b.last_update = None;
+        let app = app_with(vec![b], LayoutMode::Auto);
+        assert!(joined(&draw_to(&app, 40, 16)).contains("sample is stale"));
+    }
+
+    #[test]
+    fn compact_history_messages_match_the_full_text() {
+        // Configured source, no matching rows yet.
+        let mut app = compact_app();
+        app.requests = crate::requests::History::new(1);
+        app.requests.update(0, Ok(vec![]));
+        let text = joined(&draw_to(&app, 40, 16));
+        assert!(text.contains("No matching completions"));
+        // Pending source: reading message.
+        let mut app = compact_app();
+        app.requests = crate::requests::History::new(1);
+        let text = joined(&draw_to(&app, 40, 16));
+        assert!(text.contains("Reading request sources"));
+        // Unconfigured.
+        let mut app = compact_app();
+        app.requests = crate::requests::History::default();
+        let text = joined(&draw_to(&app, 40, 16));
+        assert!(text.contains("Request history off or unavailable."));
+    }
+
+    #[test]
+    fn compact_content_matches_the_existing_helpers() {
+        let lines = draw_to(&compact_app(), 40, 16);
+        let text = joined(&lines);
+        assert!(lines[1].contains("t · SGLang · live"), "{}", lines[1]);
+        assert!(text.contains("run 2"));
+        assert!(text.contains("queue 0"));
+        assert!(text.contains("load 42%"));
+        assert!(text.contains("in 12.3 tok/s"));
+        assert!(text.contains("out 45.7 tok/s"));
+        assert!(text.contains("model: "));
+        assert!(text.contains("m1"));
+        assert!(text.contains("KV 42%")); // gauge label from capacity()
+        assert!(text.contains("recent requests"));
+        assert!(text.contains("12:34:56"));
+        // AC7: the route cell starts with "openai/" and ends with "…".
+        let row = lines
+            .iter()
+            .find(|l| l.contains("12:34:56"))
+            .unwrap_or_else(|| panic!("no history row: {text}"));
+        assert!(row.contains("openai/") && row.contains('…'), "{row}");
+        assert!(text.contains("512/128"));
+        assert!(text.contains("1.2s"));
+        assert!(text.contains("ok"));
+        // Error and missing statuses; missing tokens show "—".
+        let mut app = compact_app();
+        app.requests = history_with(vec![
+            request("r1", "t", None, None, None, Some("failed")),
+            request("r2", "t", None, Some(7), Some(5), None),
+        ]);
+        let text = joined(&draw_to(&app, 40, 20));
+        assert!(text.contains("err"));
+        assert!(text.contains("—/7"));
+        assert!(text.contains("—/—"));
+    }
+
+    #[test]
+    fn compact_has_no_clipping_garbage_at_the_floor() {
+        let mut s = sample();
+        s.models[0].id = format!("model-{}", "x".repeat(80));
+        let mut b = backend(
+            "backend-é-name-".repeat(6).as_str(),
+            crate::gateway::Engine::Vllm,
+            Some(Ok(s)),
+        );
+        b.history.push_back(None);
+        let mut app = app_with(vec![b], LayoutMode::Auto);
+        app.requests = history_with(vec![request(
+            "openai/route-".repeat(12).as_str(),
+            "backend-é-name-".repeat(6).as_str(),
+            Some(999_999),
+            Some(888_888),
+            Some(1_234_567),
+            Some("failed"),
+        )]);
+        for (w, h) in [(40, 16), (36, 14)] {
+            let lines = draw_to(&app, w, h);
+            // No control characters anywhere.
+            for line in &lines {
+                assert!(
+                    !line.chars().any(char::is_control),
+                    "control char rendered at {w}x{h}: {line:?}"
+                );
+            }
+            // Long cells end in "…" on char boundaries.
+            assert!(lines[0].contains('…'), "{w}x{h} top bar: {}", lines[0]);
+            let model_line = lines
+                .iter()
+                .find(|l| l.contains("model: "))
+                .unwrap_or_else(|| panic!("no model line at {w}x{h}"));
+            assert!(model_line.ends_with('…'), "{w}x{h} model: {model_line}");
+            let row = lines
+                .iter()
+                .find(|l| l.contains("12:34:56"))
+                .unwrap_or_else(|| panic!("no history row at {w}x{h}"));
+            assert!(row.contains('…'), "{w}x{h} route: {row}");
+            assert!(row.contains("999k/888k"), "{w}x{h} tokens: {row}");
+            assert!(row.contains("1234.6"), "{w}x{h} duration clipped: {row}");
+            assert!(row.contains("err"), "{w}x{h} status: {row}");
+            // The engine and status stay visible next to a truncated name.
+            assert!(lines[1].contains(" · vLLM · live"), "{w}x{h}: {}", lines[1]);
+            // Footer fits within 36 columns.
+            let footer = lines.last().unwrap();
+            assert!(footer.chars().count() <= 36, "{w}x{h} footer: {footer:?}");
+        }
+    }
+
+    #[test]
+    fn full_layout_is_unchanged_at_and_above_the_breakpoint() {
+        for (w, h) in [(100, 30), (120, 40)] {
+            let text = joined(&draw_to(&compact_app(), w, h));
+            assert!(text.contains("endpoints"), "{w}x{h}");
+            assert!(text.contains("model / capacity"), "{w}x{h}");
+            assert!(text.contains(" input tok/s "), "{w}x{h}");
+            assert!(text.contains(" output tok/s "), "{w}x{h}");
+            assert!(text.contains(" running "), "{w}x{h}");
+            assert!(text.contains(" queued "), "{w}x{h}");
+            assert!(
+                text.contains("request history · recent completions"),
+                "{w}x{h}"
+            );
+            assert!(text.contains("select endpoint"), "{w}x{h}");
+            // No compact markers.
+            assert!(!text.contains(" recent requests"), "{w}x{h}");
+            assert!(!text.contains("options  ↑/↓  q quit"), "{w}x{h}");
+            // Caller IP only at 104+ columns.
+            assert_eq!(text.contains("caller IP"), w >= 104, "{w}x{h}");
+        }
+        // Two backends still draw the full layout at 100x30 and 120x40.
+        let app = app_with(
+            vec![
+                backend("alpha", crate::gateway::Engine::Ollama, Some(Ok(sample()))),
+                backend("beta", crate::gateway::Engine::Sglang, Some(Ok(sample()))),
+            ],
+            LayoutMode::Auto,
+        );
+        let text = joined(&draw_to(&app, 100, 30));
+        assert!(text.contains("endpoints"));
+        let text = joined(&draw_to(&app, 120, 40));
+        assert!(text.contains("endpoints"));
+        assert!(text.contains("Ollama") && text.contains("SGLang"), "{text}");
+    }
+
+    #[test]
+    fn forced_full_renders_full_and_guards_below_64x26() {
+        // 64x26 is the full guard boundary: full renders, unchanged.
+        let app = app_with(
+            vec![backend(
+                "t",
+                crate::gateway::Engine::Sglang,
+                Some(Ok(sample())),
+            )],
+            LayoutMode::Full,
+        );
+        let text = joined(&draw_to(&app, 64, 26));
+        assert!(text.contains("endpoints"));
+        assert!(text.contains("model / capacity"));
+        assert!(!text.contains("llmtop • enlarge"));
+        // 63x26 and 40x16 show the wrapped guard message.
+        for (w, h) in [(63, 26), (40, 16)] {
+            let text = joined(&draw_to(&app, w, h));
+            assert!(
+                text.contains("llmtop • enlarge the terminal (q quits)"),
+                "{w}x{h}"
+            );
+            assert!(text.contains("plain text: llmtop --once"), "{w}x{h}");
+            assert!(!text.contains("endpoints"), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn forced_compact_overrides_the_breakpoint() {
+        let mut app = compact_app();
+        app.layout = LayoutMode::Compact;
+        let text = joined(&draw_to(&app, 120, 40));
+        assert!(text.contains(" recent requests"));
+        assert!(text.contains("options  ↑/↓  q quit"));
+        assert!(!text.contains("endpoints"));
+        assert!(!text.contains("model / capacity"));
+        assert!(!text.contains(" input tok/s "));
+    }
+
+    #[test]
+    fn too_small_frames_render_a_wrapped_hint_without_panicking() {
+        let auto = compact_app();
+        let mut forced = compact_app();
+        forced.layout = LayoutMode::Compact;
+        for (w, h) in [(20, 6), (35, 13)] {
+            for app in [&auto, &forced] {
+                let lines = draw_to(app, w, h);
+                let text = joined(&lines);
+                // Words wrap, so assert on tokens that survive wrapping here.
+                assert!(text.contains("llmtop"), "{w}x{h}: {text}");
+                assert!(text.contains("36x14"), "{w}x{h}: {text}");
+                assert!(text.contains("q quits"), "{w}x{h}: {text}");
+                assert!(text.contains("--once"), "{w}x{h}: {text}");
+                assert!(!text.contains("endpoints"), "{w}x{h}");
+            }
+        }
+        // 10x3 shows only the first wrapped words; the draw must not panic.
+        let text = joined(&draw_to(&auto, 10, 3));
+        assert!(text.contains("llmtop"), "10x3: {text}");
+        assert!(!text.contains("endpoints"));
+        // Auto at 40x16 never shows a guard or too-small message.
+        let text = joined(&draw_to(&auto, 40, 16));
+        assert!(!text.contains("enlarge the terminal"));
+        assert!(!text.contains("too small"));
+    }
+
+    #[test]
+    fn overlay_rect_stays_inside_the_frame() {
+        let cases = [
+            ((40, 16), (0, 0, 40, 16)),
+            ((36, 14), (0, 0, 36, 14)),
+            ((30, 10), (0, 0, 30, 10)),
+            ((20, 6), (0, 0, 20, 6)),
+            ((60, 20), (0, 1, 60, 18)),
+            ((120, 40), (18, 11, 84, 18)),
+            ((100, 30), (8, 6, 84, 18)),
+        ];
+        for ((w, h), (x, y, ow, oh)) in cases {
+            let area = rect(w, h);
+            let r = overlay_rect(area).unwrap();
+            assert_eq!((r.x, r.y, r.width, r.height), (x, y, ow, oh), "{w}x{h}");
+            assert!(r.x + r.width <= w, "{w}x{h}");
+            assert!(r.y + r.height <= h, "{w}x{h}");
+            assert!(r.width <= w.min(84), "{w}x{h}");
+            assert!(r.height <= h.min(18), "{w}x{h}");
+        }
+        assert!(overlay_rect(rect(0, 5)).is_none());
+        assert!(overlay_rect(rect(5, 0)).is_none());
+    }
+
+    #[test]
+    fn overlay_drops_the_help_pane_below_46_columns() {
+        // Drawn directly: below 36x14 the draw() path shows the too-small
+        // fallback instead, so the narrow sizes are exercised here.
+        let mut app = compact_app();
+        app.menu = Some(0);
+        let p = app.settings.theme.palette();
+        for (w, h) in [(40, 16), (36, 14), (30, 10), (20, 6)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| menu_overlay(frame, frame.area(), &app, &p))
+                .unwrap();
+            let text = joined(&lines_of(&term));
+            // Single pane: no help text at any narrow size.
+            assert!(!text.contains("Color palette for borders"), "{w}x{h}");
+            // The list rows render; label cells clip on very narrow frames
+            // and the table clips rows it has no height for, as before
+            // (no scroll in v1). Values and labels assert per size.
+            if (w, h) == (20, 6) {
+                // 6 rows minus two borders leave room for the first rows only.
+                assert!(text.contains("classic"), "{w}x{h}");
+                assert!(text.contains("500"), "{w}x{h}");
+            } else {
+                for value in ["classic", "500", "bar", "true"] {
+                    assert!(text.contains(value), "{w}x{h} missing {value}");
+                }
+                if w >= 36 {
+                    for label in [
+                        "Color theme",
+                        "Update ms",
+                        "Graph symbol",
+                        "Rounded corners",
+                    ] {
+                        assert!(text.contains(label), "{w}x{h} missing {label}");
+                    }
+                } else {
+                    assert!(text.contains("Rounded"), "{w}x{h}");
+                }
+            }
+        }
+        // 60x20 keeps the two-pane layout with help text.
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        term.draw(|frame| menu_overlay(frame, frame.area(), &app, &p))
+            .unwrap();
+        let text = joined(&lines_of(&term));
+        assert!(text.contains("Color theme"));
+        assert!(text.contains("Color palette for borders"));
+    }
+
+    #[test]
+    fn compact_draws_the_menu_overlay_over_the_compact_frame() {
+        for (w, h) in [(40, 16), (36, 14)] {
+            let mut app = compact_app();
+            app.menu = Some(0);
+            let text = joined(&draw_to(&app, w, h));
+            assert!(text.contains("Color theme"), "{w}x{h}");
+            assert!(text.contains("Rounded corners"), "{w}x{h}");
+            assert!(!text.contains("Color palette for borders"), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn compact_follows_the_selected_backend() {
+        let mut app = app_with(
+            vec![
+                backend("alpha", crate::gateway::Engine::Ollama, Some(Ok(sample()))),
+                backend("beta", crate::gateway::Engine::Sglang, Some(Ok(sample()))),
+            ],
+            LayoutMode::Auto,
+        );
+        app.selected = 1;
+        app.requests = history_with(vec![
+            request(
+                "route-alpha",
+                "alpha",
+                Some(1),
+                Some(1),
+                Some(1),
+                Some("success"),
+            ),
+            request(
+                "route-beta",
+                "beta",
+                Some(2),
+                Some(2),
+                Some(2),
+                Some("success"),
+            ),
+        ]);
+        let text = joined(&draw_to(&app, 40, 16));
+        assert!(text.contains("2/2"));
+        assert!(text.contains("beta"));
+        assert!(!text.contains("alpha"));
+        assert!(text.contains("route-be…"), "{text}");
+        assert!(!text.contains("route-alph"));
+        // Moving selection back (key handling unchanged) shows backend 1.
+        app.selected = 0;
+        let text = joined(&draw_to(&app, 40, 16));
+        assert!(text.contains("1/2"));
+        assert!(text.contains("alpha"));
+        assert!(!text.contains("beta"));
+        assert!(text.contains("route-al…"), "{text}");
+    }
+
+    #[test]
+    fn compact_footer_flags_save_failures_and_fits_the_floor() {
+        let mut app = compact_app();
+        app.settings_error = true;
+        let lines = draw_to(&app, 36, 14);
+        let footer = lines.last().unwrap();
+        // Clipped at the floor, never overflowing the frame.
+        assert!(footer.contains("!save"), "{footer:?}");
+        assert!(footer.chars().count() <= 36, "{footer:?}");
+        // At 40 columns the suffix is fully visible.
+        let lines = draw_to(&app, 40, 16);
+        assert!(lines.last().unwrap().contains("!save failed"));
+        // Without the error the plain footer shows.
+        let app = compact_app();
+        let lines = draw_to(&app, 40, 16);
+        assert!(lines.last().unwrap().contains("options  ↑/↓  q quit"));
+        assert!(!lines.last().unwrap().contains("!save"));
+    }
+
+    #[test]
+    fn truncate_and_short_count_helpers() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello"); // exact fit, no ellipsis
+        assert_eq!(truncate("hello world", 6), "hello…");
+        assert_eq!(truncate("日本語です", 3), "日本…"); // char boundary safe
+        assert_eq!(truncate("ab\u{7}cd", 10), "abcd"); // control stripped via safe()
+        assert_eq!(truncate("abc", 0), "…");
+        assert_eq!(short_count(None), "—");
+        assert_eq!(short_count(Some(0)), "0");
+        assert_eq!(short_count(Some(999)), "999");
+        assert_eq!(short_count(Some(1000)), "1.0k");
+        assert_eq!(short_count(Some(1234)), "1.2k");
+        assert_eq!(short_count(Some(9999)), "9.9k");
+        assert_eq!(short_count(Some(10_000)), "10k");
+        assert_eq!(short_count(Some(12_345)), "12k");
+        assert_eq!(short_count(Some(999_999)), "999k");
+        assert_eq!(short_count(Some(1_000_000)), "1.0M");
+        assert_eq!(short_count(Some(1_234_567)), "1.2M");
+        assert_eq!(short_count(Some(9_999_999)), "9.9M");
+        assert_eq!(short_count(Some(10_000_000)), "10M");
+        assert_eq!(short_count(Some(999_999_999)), "999M");
+        for v in [
+            0,
+            999,
+            1000,
+            1234,
+            9999,
+            10_000,
+            999_999,
+            1_000_000,
+            9_999_999,
+            999_999_999,
+        ] {
+            assert!(
+                short_count(Some(v)).chars().count() <= 4,
+                "{v} exceeded 4 characters"
+            );
+        }
     }
 }

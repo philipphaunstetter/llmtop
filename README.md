@@ -218,6 +218,7 @@ api_key_file = "./omlx.key"  # Optional standalone file; relative to this TOML.
 | `--endpoint NAME=ENGINE:URL` | Add one explicitly selected engine; repeat for more. |
 | `--once` | Wait for up to two samples per engine (up to nine seconds) and print a best-effort snapshot. Shows up to five recent completions per endpoint. Not an engine health check. |
 | `--history combined\|stored\|off` | Merge live collectors and the local archive (default), read just the archive, or skip both. This does not start/stop a separate recorder. |
+| `--layout auto\|full\|compact` | Dashboard layout. `auto` (default) draws the full layout at 100×30 and above and a compact single-column layout below; `full` and `compact` force a mode. Ignored by `--once`, `scan` and `collect`. |
 | `--api-key-file PATH` | Top-level key file for configured collectors, or for one explicit engine if no collectors are configured. For multiple engines or mixed setups, prefer endpoint-specific `api_key_file` paths. |
 | `--init` | Print [the example TOML](example.toml). |
 | `--help`, `--version` | Print command help or the installed version. `scan --help` and `collect --help` list subcommand options. |
@@ -238,8 +239,25 @@ executables, settings, or archive records.
 
 ## Dashboard and controls
 
-Use a Unicode terminal at least **64 columns × 26 rows**; 120 × 40 makes the
-full table easier to read. Run `--once` in CI, redirects, or without a TTY.
+The dashboard is size-driven and follows the terminal size live — there is
+no shell-app or environment detection. At **100 columns × 30 rows and above**
+it draws the full layout: endpoint table, model/capacity panel, four graphs
+and the wide request-history table (120 × 40 makes it easier to read). Below
+that it switches to the compact single-column layout, which stays usable
+from about **40 × 16** and needs at least **36 × 14**. Below that floor — or
+below **64 × 26** with `--layout full` — llmtop prints a wrapped hint instead
+of a layout. Force a mode with `--layout auto|full|compact` (the default
+`auto` follows the size); `--once`, `scan` and `collect` ignore it. Run
+`--once` in CI, redirects, or without a TTY — it prints a plain-text snapshot
+at any size.
+
+Compact shows the selected endpoint's name, engine and status (live,
+history, polling or unavailable), running, queue and load plus input/output
+rates as numbers, the model line and capacity gauge, one output tok/s graph,
+compact recent-request rows and the options footer. Full adds totals and the
+poll interval in the top bar, the endpoint table, the kv panel's mean-request
+and latency stats, the input tok/s, running and queued graphs, and the full
+history table with caller IP at 104+ columns.
 
 | Keys | Action |
 | --- | --- |
