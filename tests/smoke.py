@@ -62,6 +62,47 @@ def _pty_write(master, data, timeout=2.0):
         select.select([], [master], [], min(remaining, .2))
 
 
+def _drain_pty(master, deadline):
+    """Read and discard master output until the pty closes (child gone) or
+    the deadline passes; returns True when the pty closed. Draining keeps
+    the app's writes flowing so it can process queued input and exit: an
+    undrained pty buffer wedges a redraw-happy app inside write() and it
+    never reads the quit key. Same errno handling as run_pty."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ready, _, _ = select.select([master], [], [], min(remaining, .2))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except BlockingIOError:
+            continue  # readable-with-no-data (macOS); deadline still applies
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                return True  # pty closed: the child exited (macOS raises EIO)
+            raise AssertionError(
+                f'pty read failed: errno {exc.errno} ({exc.strerror})') from exc
+        if not chunk:
+            return True  # EOF
+
+
+def _reap(proc, budget=5.0):
+    """Reap `proc` with a bounded poll+sleep loop and return its exit code,
+    or None if it is still alive after `budget` seconds. Never calls
+    proc.wait(timeout=...): CPython 3.15's kqueue wait path raises
+    TimeoutExpired straight out of the loop and never reaches the
+    waitpid(WNOHANG) reaping fallback on macOS, so a wedged or dead child
+    would produce a confusing TimeoutExpired instead of being reaped."""
+    deadline = time.monotonic() + budget
+    while proc.poll() is None:
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(.05)
+    return proc.returncode
+
+
 class _Screen:
     """Minimal reconstruction of what a pty shows.
 
@@ -811,13 +852,51 @@ class CliTest(unittest.TestCase):
             yield master, proc
         finally:
             if proc.poll() is None:
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.kill(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=5)
+                # Bounded reap (poll loop, never proc.wait(timeout=...)) with
+                # SIGTERM -> SIGKILL escalation, so a failing assertion in the
+                # test body can never be masked by a secondary TimeoutExpired.
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGTERM)
+                if _reap(proc, budget=3) is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signal.SIGKILL)
+                    _reap(proc, budget=5)
             os.close(master)
+
+    def _quit_pty(self, master, proc, deadline):
+        """Quit protocol for the resizable-pty tests, mirroring run_pty's
+        proven exit: write 'q', then DRAIN the master so the app's periodic
+        redraws never wedge it on a full pty buffer (the macOS CI failure:
+        undrained output blocked write(), the queued 'q' was never read and
+        the app never exited), then reap with a bounded poll loop — never
+        proc.wait(timeout=...). Escalates SIGTERM -> SIGKILL, each with a
+        bounded drain+reap, and fails loudly with diagnostics if the child
+        survives. Does NOT close the master — the context manager owns it.
+        Never leaves a running child silently."""
+        started = time.monotonic()
+        _pty_write(master, b'q')
+        closed = _drain_pty(master, min(deadline, time.monotonic() + 10))
+        if closed:
+            code = _reap(proc, budget=5)
+            if code is not None:
+                return code
+        # The app is still alive (or the pty stayed open): escalate.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGTERM)
+        _drain_pty(master, min(deadline, time.monotonic() + 3))
+        code = _reap(proc, budget=3)
+        if code is not None:
+            return code
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGKILL)
+        _drain_pty(master, time.monotonic() + 3)
+        code = _reap(proc, budget=5)
+        if code is None:
+            raise AssertionError(
+                f'pty child survived SIGKILL after {time.monotonic() - started:.1f}s '
+                f'(pid {proc.pid}): the drain kept the app\'s writes flowing, so '
+                f'this is not a full-buffer wedge')
+        return code
 
     def _wait_on_screen(self, master, screen, dec, marker, deadline):
         """Read the pty until `marker` shows up on the reconstructed screen.
@@ -856,8 +935,7 @@ class CliTest(unittest.TestCase):
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('enlarge the terminal', text)
             self.assertNotIn('select endpoint', text)
-            _pty_write(master, b'q')
-            code = proc.wait(timeout=5)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
         self.assertEqual(code, 0)
 
     def test_layout_follows_live_pty_resize(self):
@@ -880,8 +958,7 @@ class CliTest(unittest.TestCase):
             screen = _Screen(40, 16)
             self._wait_on_screen(master, screen, dec, 'recent requests', deadline)
             self.assertNotIn('model / capacity', screen.text())
-            _pty_write(master, b'q')
-            code = proc.wait(timeout=5)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
         self.assertEqual(code, 0)
 
     def test_forced_full_at_40x16_shows_the_guard_message(self):
@@ -895,8 +972,7 @@ class CliTest(unittest.TestCase):
             self.assertIn('llmtop --once', text)
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('recent requests', text)
-            _pty_write(master, b'q')
-            code = proc.wait(timeout=5)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
         self.assertEqual(code, 0)
 
     def test_forced_compact_at_120x40_stays_compact(self):
@@ -909,8 +985,7 @@ class CliTest(unittest.TestCase):
             text = screen.text()
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('select endpoint', text)
-            _pty_write(master, b'q')
-            code = proc.wait(timeout=5)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
         self.assertEqual(code, 0)
 
     def test_collector_persistence_and_restart(self):
