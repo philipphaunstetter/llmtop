@@ -81,7 +81,7 @@ impl Default for Settings {
 impl Settings {
     pub const THEMES: [Theme; 3] = [Theme::Classic, Theme::Nord, Theme::Amber];
     pub const SYMBOLS: [GraphSymbol; 3] = [GraphSymbol::Bar, GraphSymbol::Line, GraphSymbol::Dot];
-    pub const UPDATES: [u64; 4] = [250, 500, 1000, 2000];
+    pub const UPDATES: [u64; 5] = [50, 250, 500, 1000, 2000];
 
     /// (label, value, help) rows shown in the options menu.
     pub fn items(&self) -> [(&'static str, String, &'static str); 4] {
@@ -124,11 +124,14 @@ impl Settings {
         self.graph_symbol = Self::SYMBOLS[(i as i64 + dir as i64).rem_euclid(3) as usize];
     }
     pub fn cycle_update(&mut self, dir: i32) {
+        let default = Self::default().update_ms;
         let i = Self::UPDATES
             .iter()
             .position(|t| *t == self.update_ms)
-            .unwrap_or(1);
-        self.update_ms = Self::UPDATES[(i as i64 + dir as i64).rem_euclid(4) as usize];
+            .or_else(|| Self::UPDATES.iter().position(|t| *t == default))
+            .unwrap_or(0);
+        self.update_ms =
+            Self::UPDATES[(i as i64 + dir as i64).rem_euclid(Self::UPDATES.len() as i64) as usize];
     }
     pub fn toggle_rounded(&mut self) {
         self.rounded = !self.rounded;
@@ -147,10 +150,15 @@ impl Settings {
             })
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
-        if !Self::UPDATES.contains(&settings.update_ms) {
-            settings.update_ms = Self::default().update_ms;
-        }
+        settings.sanitize();
         settings
+    }
+    /// Reset fields whose persisted value is no longer selectable; unknown
+    /// update intervals fall back to the default.
+    fn sanitize(&mut self) {
+        if !Self::UPDATES.contains(&self.update_ms) {
+            self.update_ms = Self::default().update_ms;
+        }
     }
     pub fn save(&self) -> Result<()> {
         let path = Self::path().context("cannot determine config directory (set HOME)")?;
@@ -192,6 +200,63 @@ mod tests {
         assert_eq!(s.update_ms, 250);
         s.cycle_symbol(1);
         assert_eq!(s.graph_symbol, GraphSymbol::Line);
+    }
+
+    #[test]
+    fn update_cycle_includes_fifty_and_wraps_the_full_cycle() {
+        let mut s = Settings::default();
+        assert_eq!(s.update_ms, 500);
+        // A full forward cycle visits every selectable interval once.
+        let mut seen = vec![s.update_ms];
+        for _ in 1..Settings::UPDATES.len() {
+            s.cycle_update(1);
+            seen.push(s.update_ms);
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, Settings::UPDATES);
+        assert!(seen.contains(&50));
+        // One more step returns to where the cycle started.
+        s.cycle_update(1);
+        assert_eq!(s.update_ms, 500);
+        // Backwards from the default wraps through 50 to the top interval.
+        s.cycle_update(-1);
+        assert_eq!(s.update_ms, 250);
+        s.cycle_update(-1);
+        assert_eq!(s.update_ms, 50);
+        s.cycle_update(-1);
+        assert_eq!(s.update_ms, 2000);
+    }
+
+    #[test]
+    fn sanitize_keeps_selectable_intervals_and_resets_unknown_ones() {
+        let mut s = Settings {
+            update_ms: 50,
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.update_ms, 50);
+        let mut s = Settings {
+            update_ms: 750,
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.update_ms, 500);
+    }
+
+    #[test]
+    fn saved_fifty_millisecond_interval_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            update_ms: 50,
+            ..Default::default()
+        };
+        s.save_to(&path).unwrap();
+        let mut loaded: Settings = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.update_ms, 50);
+        loaded.sanitize();
+        assert_eq!(loaded.update_ms, 50);
     }
 
     #[test]
