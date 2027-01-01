@@ -268,7 +268,7 @@ history table with caller IP at 104+ columns.
 | `q` or `Esc` | Close Options, or quit when it is closed. |
 | `Ctrl+C` | Quit. |
 
-Options: theme (`classic`, `nord`, `amber`); engine interval (250/500/1000/2000
+Options: theme (`classic`, `nord`, `amber`); engine interval (50/250/500/1000/2000
 ms, default 500); graph style (`bar`, `line`, `dot`); and rounded corners. Settings
 apply live and are saved separately from endpoint configuration.
 
