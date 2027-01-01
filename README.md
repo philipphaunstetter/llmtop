@@ -275,7 +275,8 @@ apply live and are saved separately from endpoint configuration.
 
 - **Live graphs:** at most 60 in-memory samples of input/output tok/s and
   running/queued gauges for the selected endpoint. The newest sample is on the
-  right. Graphs start when the dashboard starts, not when `collect` starts.
+  right; samples spread across the full panel width. Graphs start when the
+  dashboard starts, not when `collect` starts.
 - **Rates:** counter differences over elapsed time. The first sample, missing
   series and detected resets show `—`. Zero means a measured zero. The top bar
   sums available fresh rates across endpoints. SGLang prefers scheduler
