@@ -974,11 +974,27 @@ fn graph(
     for x in inner.x + label_w..inner.x + label_w + plot_w {
         put(x, base_y, "─", p.dim);
     }
-    // Newest samples, right-aligned, one column each.
+    // Samples across the plot. When the plot is wider than the sample
+    // count, spread the samples evenly over the full width; otherwise keep
+    // the newest samples right-aligned, one column each.
     let n = values.len().min(plot_w as usize);
     let start_i = values.len() - n;
     let rows = inner.height - 1;
-    let x0 = inner.x + label_w + (plot_w - n as u16);
+    let plot_x = inner.x + label_w;
+    let spread = (plot_w as usize) > n;
+    // Column of sample i. When spreading, samples land evenly from the
+    // first to the last plot column (a lone sample sits on the last
+    // column, as before); otherwise columns are contiguous from the plot
+    // edge, which is full in that case.
+    let col_of = |i: usize| -> u16 {
+        if !spread {
+            return plot_x + i as u16;
+        }
+        if n == 1 {
+            return plot_x + plot_w - 1;
+        }
+        plot_x + ((i * (plot_w - 1) as usize + (n - 1) / 2) / (n - 1)) as u16
+    };
     let row_of = |v: f64| -> u16 {
         base_y - 1 - ((v / max).clamp(0.0, 1.0) * (rows - 1) as f64).round() as u16
     };
@@ -987,37 +1003,46 @@ fn graph(
         let Some(v) = values[start_i + i] else {
             continue;
         };
-        let x = (x0 + i as u16).min(inner.right() - 1);
         match app.settings.graph_symbol {
             GraphSymbol::Bar => {
                 let fh = (v / max).clamp(0.0, 1.0) * rows as f64;
                 let solid = fh.floor() as u16;
                 let rem = fh - fh.floor();
-                for r in 0..solid.min(rows) {
-                    let y = base_y - 1 - r;
-                    if y >= inner.y {
-                        put(x, y, "█", color);
+                // The columns this sample owns: up to the next sample's
+                // column, or the plot's right edge for the last one.
+                let end = if i + 1 < n {
+                    col_of(i + 1)
+                } else {
+                    plot_x + plot_w
+                };
+                for x in col_of(i)..end {
+                    for r in 0..solid.min(rows) {
+                        let y = base_y - 1 - r;
+                        if y >= inner.y {
+                            put(x, y, "█", color);
+                        }
                     }
-                }
-                if rem > 0.08 {
-                    let y = base_y - 1 - solid;
-                    if y >= inner.y {
-                        let idx = ((rem * 8.0).ceil() as usize).clamp(1, 8);
-                        put(x, y, ramp[idx - 1], color);
+                    if rem > 0.08 {
+                        let y = base_y - 1 - solid;
+                        if y >= inner.y {
+                            let idx = ((rem * 8.0).ceil() as usize).clamp(1, 8);
+                            put(x, y, ramp[idx - 1], color);
+                        }
                     }
                 }
             }
             GraphSymbol::Line | GraphSymbol::Dot => {
+                let x = col_of(i);
                 let y = row_of(v).max(inner.y);
                 let dot = matches!(app.settings.graph_symbol, GraphSymbol::Dot);
                 put(x, y, if dot { "·" } else { "•" }, color);
                 if !dot
                     && i > 0
-                    && x > x0
                     && let Some(prev) = values[start_i + i - 1]
                 {
+                    let px = col_of(i - 1);
                     let my = (row_of(prev).max(inner.y) + y) / 2;
-                    put(x - 1, my, "·", p.dim);
+                    put(px + (x - px) / 2, my, "·", p.dim);
                 }
             }
         }
@@ -1239,6 +1264,29 @@ mod tests {
         }
     }
 
+    /// One backend with `n` graph samples on a rising input_tps ramp
+    /// (10..10+n); `app_with_history` is the 30-sample case.
+    fn app_with_n_samples(n: usize) -> App {
+        let mut backend = Backend::new("t".into(), crate::gateway::Engine::Sglang);
+        for i in 0..n {
+            backend.history.push_back(Some(GraphPoint {
+                running: Some(1.0),
+                queued: Some(0.0),
+                input_tps: Some(10.0 + i as f64),
+                output_tps: Some(5.0 + i as f64),
+            }));
+        }
+        App {
+            backends: vec![backend],
+            selected: 0,
+            requests: crate::requests::History::default(),
+            settings: crate::settings::Settings::default(),
+            settings_error: false,
+            menu: None,
+            layout: LayoutMode::Auto,
+        }
+    }
+
     fn sample() -> Sample {
         Sample {
             models: vec![crate::engine::LoadedModel {
@@ -1369,6 +1417,31 @@ mod tests {
         Rect::new(0, 0, width, height)
     }
 
+    /// Bar-fill glyphs: solid blocks plus the fractional ramp.
+    const BAR_GLYPHS: [&str; 8] = ["█", "▁", "▂", "▃", "▄", "▅", "▆", "▇"];
+
+    /// Distinct buffer columns holding any of `glyphs`, ascending.
+    fn glyph_columns(term: &Terminal<TestBackend>, glyphs: &[&str]) -> Vec<u16> {
+        let buf = term.backend().buffer();
+        let area = buf.area();
+        let mut cols: Vec<u16> = Vec::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if glyphs.contains(&buf[(x, y)].symbol()) && !cols.contains(&x) {
+                    cols.push(x);
+                }
+            }
+        }
+        cols.sort_unstable();
+        cols
+    }
+
+    /// Leftmost and rightmost columns holding any of `glyphs`.
+    fn glyph_extent(term: &Terminal<TestBackend>, glyphs: &[&str]) -> Option<(u16, u16)> {
+        let cols = glyph_columns(term, glyphs);
+        Some((*cols.first()?, *cols.last()?))
+    }
+
     #[test]
     fn graph_renders_pixels() {
         let app = app_with_history();
@@ -1391,6 +1464,79 @@ mod tests {
         assert!(bars > 5, "chart drew too few bar cells (got {bars})");
         assert_eq!(buf[(3, area.bottom() - 2)].symbol(), "0");
         assert_eq!(buf[(4, area.bottom() - 1)].symbol(), "─");
+    }
+
+    #[test]
+    fn graph_spreads_samples_across_full_width() {
+        // LL-118: 60 samples (the HISTORY cap) on wide panels must spread
+        // across the full plot width — bar and line glyphs reach from the
+        // first plot column to the last, with no blank left half. Covers
+        // the full layout at 250x30, compact at 250x18 and narrow 100x30.
+        for (width, height) in [(250, 30), (250, 18), (100, 30)] {
+            // One-cell border; the fixture max label "69" floors to the
+            // 3-column gutter, so the plot spans column 4 to width - 2.
+            let plot_x = 4;
+            let plot_right = width - 2;
+            for symbol in [GraphSymbol::Bar, GraphSymbol::Line] {
+                let mut app = app_with_n_samples(60);
+                app.settings.graph_symbol = symbol;
+                let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+                term.draw(|frame| {
+                    graph(
+                        frame,
+                        rect(width, height),
+                        &app.backends[0],
+                        "input tok/s",
+                        Color::Cyan,
+                        &app,
+                        |s| s.input_tps,
+                    )
+                })
+                .unwrap();
+                let glyphs = match symbol {
+                    GraphSymbol::Bar => BAR_GLYPHS.to_vec(),
+                    _ => vec!["•"],
+                };
+                let (first, last) = glyph_extent(&term, &glyphs).expect("no data glyphs drawn");
+                assert_eq!(
+                    (first, last),
+                    (plot_x, plot_right),
+                    "{symbol:?} glyphs span {first}..={last} at {width}x{height}, \
+                     expected {plot_x}..={plot_right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn graph_keeps_one_column_per_sample_when_plot_is_full() {
+        // LL-118 regression guard: when samples outnumber plot columns
+        // (60 samples on a 40x8 panel → 35 plot columns), the newest
+        // samples keep filling every plot column, one column each.
+        let mut app = app_with_n_samples(60);
+        app.settings.graph_symbol = GraphSymbol::Bar;
+        let mut term = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        term.draw(|frame| {
+            graph(
+                frame,
+                rect(40, 8),
+                &app.backends[0],
+                "input tok/s",
+                Color::Cyan,
+                &app,
+                |s| s.input_tps,
+            )
+        })
+        .unwrap();
+        // 3-column gutter; the plot spans columns 4..=38, i.e. 35 columns.
+        let cols = glyph_columns(&term, &BAR_GLYPHS);
+        assert_eq!(cols.first().copied(), Some(4));
+        assert_eq!(cols.last().copied(), Some(38));
+        assert_eq!(
+            cols.len(),
+            35,
+            "expected one column per sample, got {cols:?}"
+        );
     }
 
     #[test]

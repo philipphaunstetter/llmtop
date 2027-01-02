@@ -113,6 +113,9 @@ class _Screen:
     movement (CSI A-D), erase (CSI J/K), raw text, CR/LF/BS/TAB, and
     ignores everything else (SGR colors, alternate screen, cursor
     visibility, mouse modes). Enough to answer "is this text on screen".
+    A pty read can split an escape sequence anywhere; the incomplete tail
+    is carried in _pending and prepended to the next feed() so the
+    sequence completes instead of being dropped.
     """
 
     def __init__(self, cols, rows):
@@ -120,8 +123,13 @@ class _Screen:
         self.rows = max(rows, 1)
         self.grid = [[' '] * self.cols for _ in range(self.rows)]
         self.row = self.col = 0
+        self._pending = ''
 
     def feed(self, text):
+        # Prepend the carried tail of the previous chunk so a sequence
+        # split across pty reads completes here.
+        text = self._pending + text
+        self._pending = ''
         i, n = 0, len(text)
         while i < n:
             ch = text[i]
@@ -131,13 +139,15 @@ class _Screen:
                     while j < n and not (0x40 <= ord(text[j]) <= 0x7E):
                         j += 1
                     if j >= n:
-                        break  # incomplete sequence at the chunk end
+                        self._carry(text[i:])
+                        break  # incomplete CSI: the final byte is in a later chunk
                     self._csi(text[i + 2:j], text[j])
                     i = j + 1
                 elif i + 1 < n:
                     i += 2  # two-byte escape (e.g. ESC ( B): skip the charset byte)
                 else:
-                    break  # trailing ESC
+                    self._carry(text[i:])
+                    break  # trailing ESC: its next byte is in a later chunk
                 continue
             if ch == '\r':
                 self.col = 0
@@ -153,6 +163,13 @@ class _Screen:
                     self.grid[self.row][self.col] = ch
                 self.col = min(self.col + 1, self.cols - 1)
             i += 1
+
+    # Real escape sequences are far smaller than this; a pending tail that
+    # grows past it is garbage, so drop it instead of buffering forever.
+    _MAX_PENDING = 4096
+
+    def _carry(self, tail):
+        self._pending = tail if len(tail) <= self._MAX_PENDING else ''
 
     def _csi(self, params, final):
         if params.startswith('?') or final not in 'HfABCDJK':
@@ -985,6 +1002,39 @@ class CliTest(unittest.TestCase):
             text = screen.text()
             self.assertNotIn('model / capacity', text)
             self.assertNotIn('select endpoint', text)
+            code = self._quit_pty(master, proc, time.monotonic() + 15)
+        self.assertEqual(code, 0)
+
+    def test_full_layout_at_250x30_renders_the_graphs(self):
+        # LL-118 guard: a wide 250x30 terminal resolves to the full layout
+        # and renders the throughput graphs across the full canvas. Sample
+        # spreading is asserted in the Rust unit tests (graph geometry);
+        # here the screen must survive chunked pty reads end to end.
+        conf = self._layout_config()
+        deadline = time.monotonic() + 30
+        with self._resizable_pty(['--config', conf], 250, 30) as (master, proc):
+            dec = codecs.getincrementaldecoder('utf-8')()
+            screen = _Screen(250, 30)
+            # The ~15 KB frame splits across pty reads; wait for markers at
+            # increasing depth (panels, graph titles, request table) so the
+            # chunk boundaries in between are exercised before asserting.
+            self._wait_on_screen(master, screen, dec, 'model / capacity', deadline)
+            self._wait_on_screen(master, screen, dec, 'input tok/s', deadline)
+            self._wait_on_screen(master, screen, dec, 'output tok/s', deadline)
+            self._wait_on_screen(master, screen, dec, 'caller IP', deadline)
+            text = screen.text()
+            self.assertIn('input tok/s', text)
+            self.assertIn('output tok/s', text)
+            self.assertNotIn('recent requests', text)
+            self.assertNotIn('enlarge the terminal', text)
+            # Both throughput panels render side by side on one row: the
+            # wide canvas carries both graphs, not just the right half.
+            title_rows = [line for line in text.split('\n') if 'input tok/s' in line]
+            self.assertEqual(len(title_rows), 1, f'input graph title rows: {title_rows}')
+            self.assertIn('output tok/s', title_rows[0])
+            # A dropped escape sequence leaks raw SGR text into the grid
+            # (e.g. '38;5;8' for the dim DarkGray palette colour).
+            self.assertNotIn('38;5;', text)
             code = self._quit_pty(master, proc, time.monotonic() + 15)
         self.assertEqual(code, 0)
 
