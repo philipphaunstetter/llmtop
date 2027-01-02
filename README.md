@@ -268,8 +268,9 @@ history table with caller IP at 104+ columns.
 | `q` or `Esc` | Close Options, or quit when it is closed. |
 | `Ctrl+C` | Quit. |
 
-Options: theme (`classic`, `nord`, `amber`); engine interval (50/250/500/1000/2000
-ms, default 500); graph style (`bar`, `line`, `dot`); and rounded corners. Settings
+Options: theme (`classic`, `nord`, `amber`, `dracula`, `gruvbox`, `catppuccin`,
+`tokyo-night`, `high-contrast`); engine interval (50/250/500/1000/2000 ms,
+default 500); graph style (`bar`, `line`, `dot`); and rounded corners. Settings
 apply live and are saved separately from endpoint configuration.
 
 - **Live graphs:** at most 60 in-memory samples of input/output tok/s and

@@ -131,6 +131,9 @@ pub struct Palette {
     pub good: Color,
     pub warn: Color,
     pub bad: Color,
+    /// Foreground of the capacity/KV gauge label, readable on every
+    /// theme's gauge fills (ratatui paints the label over the bar).
+    pub gauge_label: Color,
     pub select: Style,
 }
 impl Theme {
@@ -148,6 +151,7 @@ impl Theme {
                 good: Color::Green,
                 warn: Color::Yellow,
                 bad: Color::Red,
+                gauge_label: Color::Black,
                 select: Style::new()
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
@@ -164,6 +168,7 @@ impl Theme {
                 good: Color::Rgb(163, 190, 140),
                 warn: Color::Rgb(235, 203, 139),
                 bad: Color::Rgb(191, 97, 106),
+                gauge_label: Color::Rgb(46, 52, 64),
                 select: Style::new()
                     .bg(Color::Rgb(59, 66, 82))
                     .add_modifier(Modifier::BOLD),
@@ -180,6 +185,98 @@ impl Theme {
                 good: Color::Yellow,
                 warn: Color::LightYellow,
                 bad: Color::Red,
+                gauge_label: Color::Black,
+                select: Style::new()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            },
+            // Official Dracula palette (draculatheme.com).
+            Theme::Dracula => Palette {
+                border: Color::Rgb(189, 147, 249),   // purple #bd93f9
+                title: Color::Rgb(255, 121, 198),    // pink #ff79c6
+                header: Color::Rgb(139, 233, 253),   // cyan #8be9fd
+                dim: Color::Rgb(98, 114, 164),       // comment #6272a4
+                input: Color::Rgb(139, 233, 253),    // cyan #8be9fd
+                output: Color::Rgb(255, 121, 198),   // pink #ff79c6
+                running: Color::Rgb(80, 250, 123),   // green #50fa7b
+                queued: Color::Rgb(255, 184, 108),   // orange #ffb86c
+                good: Color::Rgb(80, 250, 123),      // green #50fa7b
+                warn: Color::Rgb(241, 250, 140),     // yellow #f1fa8c
+                bad: Color::Rgb(255, 85, 85),        // red #ff5555
+                gauge_label: Color::Rgb(40, 42, 54), // background #282a36
+                select: Style::new()
+                    .bg(Color::Rgb(68, 71, 90)) // current line #44475a
+                    .add_modifier(Modifier::BOLD),
+            },
+            // Official Gruvbox Dark (hard background) palette.
+            Theme::Gruvbox => Palette {
+                border: Color::Rgb(131, 165, 152),   // bright blue #83a598
+                title: Color::Rgb(254, 128, 25),     // bright orange #fe8019
+                header: Color::Rgb(131, 165, 152),   // bright blue #83a598
+                dim: Color::Rgb(124, 111, 100),      // bg4 #7c6f64
+                input: Color::Rgb(131, 165, 152),    // bright blue #83a598
+                output: Color::Rgb(211, 134, 155),   // bright purple #d3869b
+                running: Color::Rgb(184, 187, 38),   // bright green #b8bb26
+                queued: Color::Rgb(254, 128, 25),    // bright orange #fe8019
+                good: Color::Rgb(184, 187, 38),      // bright green #b8bb26
+                warn: Color::Rgb(250, 189, 47),      // bright yellow #fabd2f
+                bad: Color::Rgb(251, 73, 52),        // bright red #fb4934
+                gauge_label: Color::Rgb(29, 32, 33), // bg_hard #1d2021
+                select: Style::new()
+                    .bg(Color::Rgb(80, 73, 69)) // bg2 #504945
+                    .add_modifier(Modifier::BOLD),
+            },
+            // Official Catppuccin Mocha palette.
+            Theme::Catppuccin => Palette {
+                border: Color::Rgb(203, 166, 247),   // mauve #cba6f7
+                title: Color::Rgb(180, 190, 254),    // lavender #b4befe
+                header: Color::Rgb(137, 220, 235),   // sky #89dceb
+                dim: Color::Rgb(108, 112, 134),      // overlay0 #6c7086
+                input: Color::Rgb(148, 226, 213),    // teal #94e2d5
+                output: Color::Rgb(137, 180, 250),   // blue #89b4fa
+                running: Color::Rgb(166, 227, 161),  // green #a6e3a1
+                queued: Color::Rgb(250, 179, 135),   // peach #fab387
+                good: Color::Rgb(166, 227, 161),     // green #a6e3a1
+                warn: Color::Rgb(249, 226, 175),     // yellow #f9e2af
+                bad: Color::Rgb(243, 139, 168),      // red #f38ba8
+                gauge_label: Color::Rgb(30, 30, 46), // base #1e1e2e
+                select: Style::new()
+                    .bg(Color::Rgb(69, 71, 90)) // surface1 #45475a
+                    .add_modifier(Modifier::BOLD),
+            },
+            // Official Tokyo Night palette.
+            Theme::TokyoNight => Palette {
+                border: Color::Rgb(122, 162, 247),   // blue #7aa2f7
+                title: Color::Rgb(125, 207, 255),    // cyan #7dcfff
+                header: Color::Rgb(122, 162, 247),   // blue #7aa2f7
+                dim: Color::Rgb(65, 72, 104),        // bright black #414868
+                input: Color::Rgb(125, 207, 255),    // cyan #7dcfff
+                output: Color::Rgb(187, 154, 247),   // magenta #bb9af7
+                running: Color::Rgb(158, 206, 106),  // green #9ece6a
+                queued: Color::Rgb(224, 175, 104),   // yellow #e0af68
+                good: Color::Rgb(158, 206, 106),     // green #9ece6a
+                warn: Color::Rgb(224, 175, 104),     // yellow #e0af68
+                bad: Color::Rgb(247, 118, 142),      // red #f7768e
+                gauge_label: Color::Rgb(26, 27, 38), // background #1a1b26
+                select: Style::new()
+                    .bg(Color::Rgb(65, 72, 104)) // bright black #414868
+                    .add_modifier(Modifier::BOLD),
+            },
+            // 16-colour ANSI-safe high contrast: white chrome, distinct
+            // hues for data, semantic status colours.
+            Theme::HighContrast => Palette {
+                border: Color::White,
+                title: Color::White,
+                header: Color::White,
+                dim: Color::DarkGray,
+                input: Color::LightCyan,
+                output: Color::LightMagenta,
+                running: Color::LightGreen,
+                queued: Color::LightYellow,
+                good: Color::LightGreen,
+                warn: Color::LightYellow,
+                bad: Color::LightRed,
+                gauge_label: Color::Black,
                 select: Style::new()
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
@@ -506,8 +603,13 @@ fn compact_model_capacity(frame: &mut Frame, area: Rect, app: &App, p: &Palette)
                 Gauge::default()
                     .ratio(ratio.clamp(0.0, 1.0))
                     .gauge_style(Style::new().fg(gauge_color(p, Some(ratio))).bg(p.dim))
-                    .style(Style::new().fg(Color::Black).add_modifier(Modifier::BOLD))
-                    .label(label),
+                    .label(Span::styled(
+                        label,
+                        Style::new()
+                            .fg(p.gauge_label)
+                            .bg(gauge_color(p, Some(ratio)))
+                            .add_modifier(Modifier::BOLD),
+                    )),
                 gauge_line,
             );
         }
@@ -773,8 +875,13 @@ fn kv_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                 Gauge::default()
                     .ratio(ratio.clamp(0.0, 1.0))
                     .gauge_style(Style::new().fg(gauge_color(p, Some(ratio))).bg(p.dim))
-                    .style(Style::new().fg(Color::Black).add_modifier(Modifier::BOLD))
-                    .label(label),
+                    .label(Span::styled(
+                        label,
+                        Style::new()
+                            .fg(p.gauge_label)
+                            .bg(gauge_color(p, Some(ratio)))
+                            .add_modifier(Modifier::BOLD),
+                    )),
                 gauge_area,
             );
         }
@@ -1078,7 +1185,7 @@ fn menu_overlay(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             row
         }
     });
-    let list = Table::new(rows, [Constraint::Fill(1), Constraint::Length(12)]).block(
+    let list = Table::new(rows, [Constraint::Fill(1), Constraint::Length(14)]).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::new().fg(p.dim)),
@@ -1807,6 +1914,48 @@ mod tests {
             assert!(
                 short_count(Some(v)).chars().count() <= 4,
                 "{v} exceeded 4 characters"
+            );
+        }
+    }
+
+    /// Every theme defines a gauge-label colour that differs from each fill
+    /// the capacity gauge can take, so the label stays readable on any ratio.
+    #[test]
+    fn every_theme_defines_a_readable_gauge_label() {
+        for theme in crate::settings::Settings::THEMES {
+            let p = theme.palette();
+            assert_ne!(p.gauge_label, p.input, "{theme}: label == input fill");
+            assert_ne!(p.gauge_label, p.warn, "{theme}: label == warn fill");
+            assert_ne!(p.gauge_label, p.bad, "{theme}: label == bad fill");
+        }
+    }
+
+    /// The capacity gauge label is painted with the theme's `gauge_label`
+    /// foreground on the fill colour — never the old hard-coded black.
+    #[test]
+    fn gauge_label_renders_on_the_capacity_gauge() {
+        for theme in crate::settings::Settings::THEMES {
+            let mut app = compact_app();
+            app.settings.theme = theme;
+            let p = theme.palette();
+            // The compact fixture's kv_fraction is 0.42, below the warn band.
+            let fill = gauge_color(&p, Some(0.42));
+            let mut term = Terminal::new(TestBackend::new(40, 16)).unwrap();
+            term.draw(|frame| draw(frame, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let area = buf.area();
+            let mut label = String::new();
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    let cell = &buf[(x, y)];
+                    if cell.fg == p.gauge_label && cell.bg == fill {
+                        label.push_str(cell.symbol());
+                    }
+                }
+            }
+            assert!(
+                label.contains("KV 42"),
+                "{theme}: gauge label not rendered (got {label:?})"
             );
         }
     }

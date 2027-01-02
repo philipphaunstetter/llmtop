@@ -29,6 +29,13 @@ pub enum Theme {
     Classic,
     Nord,
     Amber,
+    Dracula,
+    Gruvbox,
+    Catppuccin,
+    #[serde(rename = "tokyo-night")]
+    TokyoNight,
+    #[serde(rename = "high-contrast")]
+    HighContrast,
 }
 impl std::fmt::Display for Theme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +43,11 @@ impl std::fmt::Display for Theme {
             Theme::Classic => "classic",
             Theme::Nord => "nord",
             Theme::Amber => "amber",
+            Theme::Dracula => "dracula",
+            Theme::Gruvbox => "gruvbox",
+            Theme::Catppuccin => "catppuccin",
+            Theme::TokyoNight => "tokyo-night",
+            Theme::HighContrast => "high-contrast",
         })
     }
 }
@@ -79,7 +91,16 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub const THEMES: [Theme; 3] = [Theme::Classic, Theme::Nord, Theme::Amber];
+    pub const THEMES: [Theme; 8] = [
+        Theme::Classic,
+        Theme::Nord,
+        Theme::Amber,
+        Theme::Dracula,
+        Theme::Gruvbox,
+        Theme::Catppuccin,
+        Theme::TokyoNight,
+        Theme::HighContrast,
+    ];
     pub const SYMBOLS: [GraphSymbol; 3] = [GraphSymbol::Bar, GraphSymbol::Line, GraphSymbol::Dot];
     pub const UPDATES: [u64; 5] = [50, 250, 500, 1000, 2000];
 
@@ -114,7 +135,8 @@ impl Settings {
             .iter()
             .position(|t| *t == self.theme)
             .unwrap_or(0);
-        self.theme = Self::THEMES[(i as i64 + dir as i64).rem_euclid(3) as usize];
+        self.theme =
+            Self::THEMES[(i as i64 + dir as i64).rem_euclid(Self::THEMES.len() as i64) as usize];
     }
     pub fn cycle_symbol(&mut self, dir: i32) {
         let i = Self::SYMBOLS
@@ -195,11 +217,77 @@ mod tests {
         assert_eq!(s.theme, Theme::Nord);
         s.cycle_theme(-1);
         s.cycle_theme(-1);
-        assert_eq!(s.theme, Theme::Amber);
+        // Backwards past the first theme wraps to the last of the full list.
+        assert_eq!(s.theme, Theme::HighContrast);
         s.cycle_update(-1);
         assert_eq!(s.update_ms, 250);
         s.cycle_symbol(1);
         assert_eq!(s.graph_symbol, GraphSymbol::Line);
+    }
+
+    #[test]
+    fn theme_cycle_visits_every_theme_and_wraps() {
+        // A full forward cycle visits every theme exactly once and returns.
+        let mut s = Settings::default();
+        let mut seen = vec![s.theme];
+        for _ in 1..Settings::THEMES.len() {
+            s.cycle_theme(1);
+            seen.push(s.theme);
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_by_key(|t| Settings::THEMES.iter().position(|x| x == t).unwrap());
+        assert_eq!(sorted, Settings::THEMES);
+        s.cycle_theme(1);
+        assert_eq!(s.theme, Theme::Classic);
+        // Backwards from the first theme wraps through the whole list.
+        s.cycle_theme(-1);
+        assert_eq!(s.theme, Settings::THEMES[Settings::THEMES.len() - 1]);
+        // Large steps wrap identically to single steps.
+        let mut big = Settings::default();
+        for _ in 0..3 {
+            big.cycle_theme(7);
+        }
+        assert_eq!(big.theme, Settings::THEMES[21 % Settings::THEMES.len()]);
+    }
+
+    #[test]
+    fn themes_list_is_the_documented_order() {
+        assert_eq!(
+            Settings::THEMES,
+            [
+                Theme::Classic,
+                Theme::Nord,
+                Theme::Amber,
+                Theme::Dracula,
+                Theme::Gruvbox,
+                Theme::Catppuccin,
+                Theme::TokyoNight,
+                Theme::HighContrast,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_theme_name_round_trips_through_toml() {
+        for theme in Settings::THEMES {
+            let s = Settings {
+                theme,
+                ..Default::default()
+            };
+            let text = toml::to_string_pretty(&s).unwrap();
+            // The persisted name is the lowercase-hyphenated display name.
+            assert!(
+                text.contains(&format!("theme = \"{}\"", theme)),
+                "{theme} missing from {text}"
+            );
+            let back: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(back.theme, theme);
+        }
+        // Hyphenated names parse from their exact config spelling.
+        let s: Settings = toml::from_str("theme = \"tokyo-night\"").unwrap();
+        assert_eq!(s.theme, Theme::TokyoNight);
+        let s: Settings = toml::from_str("theme = \"high-contrast\"").unwrap();
+        assert_eq!(s.theme, Theme::HighContrast);
     }
 
     #[test]
